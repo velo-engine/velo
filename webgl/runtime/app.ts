@@ -35,6 +35,8 @@ export class Config {
 	language = 'en'
 	// Draw sprites from the atlas pages `velo build webgl` made (see Gfx.atlas_slot), so sprites on different textures draw as one batch.
 	atlas = true
+	// Esc closes the game on desktop; nothing to close in a browser (kept so game code compiles the same).
+	escape_quits = true
 	on_scene_loaded: ((a: App) => void) | null = null
 }
 

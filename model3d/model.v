@@ -223,3 +223,35 @@ pub fn (m &Model) skin_matrices(globals []core.Mat4, mut out []core.Mat4) {
 		out[i] = globals[i] * b.inverse_bind
 	}
 }
+
+// append adds `o`'s triangles to `m`, moved by `xf` (normals turned by it too): builds one mesh out of many
+// primitives, e.g. a house from boxes, cylinders and cones, so it draws in a single call.
+pub fn (mut m MeshData) append(o &MeshData, xf core.Mat4) {
+	base := u32(m.positions.len / 3)
+	nm := xf.inverse().transposed() // normals follow the inverse transpose (right under non-uniform scale)
+	for i := 0; i + 2 < o.positions.len; i += 3 {
+		p := xf.transform_point(core.vec3(o.positions[i], o.positions[i + 1], o.positions[i + 2]))
+		m.positions << p.x
+		m.positions << p.y
+		m.positions << p.z
+		mut n := core.vec3(0, 1, 0)
+		if i + 2 < o.normals.len {
+			n = nm.transform_dir(core.vec3(o.normals[i], o.normals[i + 1], o.normals[i + 2])).normalized()
+		}
+		m.normals << n.x
+		m.normals << n.y
+		m.normals << n.z
+	}
+	for i in 0 .. o.positions.len / 3 {
+		if i * 2 + 1 < o.uvs.len {
+			m.uvs << o.uvs[i * 2]
+			m.uvs << o.uvs[i * 2 + 1]
+		} else {
+			m.uvs << 0
+			m.uvs << 0
+		}
+	}
+	for ix in o.indices {
+		m.indices << base + ix
+	}
+}

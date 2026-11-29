@@ -43,6 +43,24 @@ export class MeshData {
 		this.tri(a, b, c)
 		this.tri(a, c, d)
 	}
+	// append adds `o`'s triangles to this mesh, moved by `xf` (normals turned by it too).
+	append(o: MeshData, xf: Mat4) {
+		const base = Math.trunc(this.positions.length / 3)
+		const nv = Math.trunc(o.positions.length / 3)
+		const nm = xf.inverse().transposed() // normals follow the inverse transpose (right under non-uniform scale)
+		for (let i = 0; i < nv; i++) {
+			const p = xf.transform_point(vec3(o.positions[i * 3], o.positions[i * 3 + 1], o.positions[i * 3 + 2]))
+			this.positions.push(p.x, p.y, p.z)
+			let n = vec3(0, 1, 0)
+			if (i * 3 + 2 < o.normals.length) {
+				n = nm.transform_dir(vec3(o.normals[i * 3], o.normals[i * 3 + 1], o.normals[i * 3 + 2])).normalized()
+			}
+			this.normals.push(n.x, n.y, n.z)
+			if (i * 2 + 1 < o.uvs.length) this.uvs.push(o.uvs[i * 2], o.uvs[i * 2 + 1])
+			else this.uvs.push(0, 0)
+		}
+		for (const ix of o.indices) this.indices.push(base + ix)
+	}
 }
 
 // Bone — one joint of the skeleton. Bones are ordered parents first.

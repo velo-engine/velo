@@ -55,6 +55,9 @@ fn acquire_model(mut db assets.AssetDatabase, id string) &model3d.Model {
 }
 
 fn release_model(id string) {
+	if id == '' {
+		return // `ends_with('')` would match (and release) whichever model comes first
+	}
 	mut c := cache()
 	for key, mut cm in c.models {
 		if key == id || cm.path.ends_with(id) {

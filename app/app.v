@@ -30,6 +30,8 @@ pub:
 	language string = 'en'
 	// The developer tools: F1 overlay, F2 profiler, ` console (see core.Console). Turn off for the shipped game.
 	debug_tools bool = true
+	// Esc closes the game on desktop. Turn off when the game uses Esc itself (cancel, back, pause).
+	escape_quits bool = true
 	// Draw sprites from the atlas pages `velo build` made (folders with an atlas.toml, see `velo atlas`), so sprites
 	// on different textures draw as one batch (see render/atlas.v). Off: every texture is its own GPU image.
 	atlas bool = true
@@ -534,7 +536,7 @@ fn on_event(e &gg.Event, mut a App) {
 			} else {
 				a.input.key_down(int(e.key_code))
 			}
-			if e.key_code == .escape && !a.keyboard_shown { // Esc while typing leaves the text field instead
+			if e.key_code == .escape && !a.keyboard_shown && a.cfg.escape_quits { // Esc while typing leaves the text field instead
 				a.ctx.quit()
 			}
 		}

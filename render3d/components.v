@@ -196,6 +196,7 @@ pub mut:
 	shadow       bool // a soft round shadow on the ground (y = 0) under the node
 	shadow_size  f32            = 1
 	model_data   &model3d.Model = unsafe { nil } @[hide]
+	model_owned  bool           @[hide] // set_model: built in code, not in the model cache
 	model_ver    int            @[hide]
 	uv_offset    core.Vec2      @[hide]
 }
@@ -205,10 +206,21 @@ pub fn (mut m MeshRenderer3D) on_load() {
 }
 
 pub fn (mut m MeshRenderer3D) on_destroy() {
-	if m.model_data != unsafe { nil } {
+	if m.model_data != unsafe { nil } && !m.model_owned {
 		release_model(m.model.id)
 		m.model_data = unsafe { nil }
 	}
+}
+
+// set_model draws a model built in code (model3d primitives joined with MeshData.append) instead of `mesh` or a
+// model asset. Share one Model between many renderers: it is uploaded to the GPU once.
+pub fn (mut m MeshRenderer3D) set_model(model &model3d.Model) {
+	if m.model_data != unsafe { nil } && !m.model_owned {
+		release_model(m.model.id)
+	}
+	m.model = assets.AssetRef[assets.Model]{}
+	m.model_data = unsafe { model }
+	m.model_owned = true
 }
 
 fn (mut m MeshRenderer3D) reload_model() {

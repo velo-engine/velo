@@ -222,6 +222,7 @@ export class MeshRenderer3D extends core.Component {
 	shadow = false // a soft round shadow on the ground (y = 0) under the node
 	shadow_size = 1
 	model_data: model3d.Model | null = null
+	model_owned = false // set_model: built in code, not in the model cache
 	model_ver = 0
 	uv_offset = new Vec2()
 
@@ -229,10 +230,17 @@ export class MeshRenderer3D extends core.Component {
 		this.reload_model()
 	}
 	on_destroy() {
-		if (this.model_data !== null) {
+		if (this.model_data !== null && !this.model_owned) {
 			release_model(this.model.id)
-			this.model_data = null
 		}
+		this.model_data = null
+	}
+	// set_model draws a model built in code instead of `mesh` or a model asset (uploaded to the GPU once).
+	set_model(model: model3d.Model) {
+		if (this.model_data !== null && !this.model_owned) release_model(this.model.id)
+		this.model = new assets.AssetRef('', assets.Model)
+		this.model_data = model
+		this.model_owned = true
 	}
 	reload_model() {
 		if (!this.model.is_set() || !this.node || !this.node.scene) return
@@ -719,6 +727,7 @@ function acquire_model(db: assets.AssetDatabase, id: string): model3d.Model | nu
 }
 
 function release_model(id: string) {
+	if (id === '') return // endsWith('') would match (and release) whichever model comes first
 	for (const [key, cm] of model_cache) {
 		if (key === id || cm.path.endsWith(id)) {
 			cm.refs--
