@@ -104,7 +104,8 @@ fn ensure_vactivity(vab_exe string) {
 	vab_dir := os.dir(vab_exe)
 	candidates := [
 		os.join_path(vab_dir, 'platforms', 'android', 'src', 'io', 'v', 'android', 'VActivity.java'),
-		os.join_path(os.vmodules_dir(), 'vab', 'platforms', 'android', 'src', 'io', 'v', 'android', 'VActivity.java'),
+		os.join_path(os.vmodules_dir(), 'vab', 'platforms', 'android', 'src', 'io', 'v', 'android',
+			'VActivity.java'),
 	]
 	for path in candidates {
 		if os.is_file(path) {
@@ -168,12 +169,56 @@ fn load_android_env(p Project) {
 	}
 }
 
+// v_mod_dependencies lists the module names in the `dependencies: [...]` field of the project's v.mod.
+fn v_mod_dependencies(p Project) []string {
+	text := os.read_file(os.join_path(p.dir, 'v.mod')) or { return [] }
+	start := text.index('dependencies') or { return [] }
+	open := text.index_after('[', start) or { return [] }
+	close := text.index_after(']', open) or { return [] }
+	mut deps := []string{}
+	for part in text[open + 1..close].split(',') {
+		name := part.trim_space().trim('\'"').trim_space()
+		if name != '' {
+			deps << name
+		}
+	}
+	return deps
+}
+
+// install_module_android_glue runs `tools/install.py android --project <game>` of every v.mod dependency
+// that ships one, before each Android build. These scripts copy the module's Java bridge and manifest
+// entries into android/deps, which other modules' dependency scripts (AdMob's fetch_deps.py) wipe and
+// rebuild: without this, a missing bridge builds fine and only fails silently at run time.
+// The scripts are idempotent; a failing one stops the build with its own message.
+fn install_module_android_glue(p Project) {
+	deps := v_mod_dependencies(p)
+	if deps.len == 0 {
+		return
+	}
+	python := os.find_abs_path_of_executable('python3') or { '' }
+	for name in deps {
+		script := os.join_path(os.vmodules_dir(), name, 'tools', 'install.py')
+		if !os.is_file(script) {
+			continue
+		}
+		if python == '' {
+			fail('python3 not found: it is needed to run ${script}')
+		}
+		step('installing the Android glue of module ${name}')
+		code := run(python, [script, 'android', '--project', p.dir])
+		if code != 0 {
+			fail('${script} failed (exit code ${code}); fix the problem above, then build again')
+		}
+	}
+}
+
 fn build_android(home string, p Project, o MobileOptions) {
 	vab := find_vab()
 	ensure_vactivity(vab)
 	load_android_env(p)
 	ensure_java_home()
 	gen := prepare_mobile_build(home, p)
+	install_module_android_glue(p)
 
 	build_dir := p.build_dir('android')
 	extra := os.join_path(build_dir, 'apk_assets')
