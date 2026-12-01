@@ -33,8 +33,10 @@ export class Config {
 	save_file = ''
 	// Language used when neither the saved choice nor the browser's language has a table in `locales/` (see core.Locale).
 	language = 'en'
-	// Pack small textures into shared pages so sprites on different textures draw as one batch (see Gfx.atlas_slot).
+	// Draw sprites from the atlas pages `velo build webgl` made (see Gfx.atlas_slot), so sprites on different textures draw as one batch.
 	atlas = true
+	// Esc closes the game on desktop; nothing to close in a browser (kept so game code compiles the same).
+	escape_quits = true
 	on_scene_loaded: ((a: App) => void) | null = null
 }
 
@@ -88,6 +90,10 @@ export class App {
 	running = false
 	text_el: HTMLInputElement | null = null
 	safe_probe: HTMLDivElement | null = null
+	// A renderer for a 3D world (velo.render3d's install sets it): called every frame after the 2D world (a backdrop)
+	// and before Canvas nodes (the HUD), with the canvas size in pixels.
+	world_draw: ((data: unknown, scene: core.Scene, width: number, height: number) => void) | null = null
+	world_data: unknown = null
 
 	constructor(cfg: Config, db: assets.AssetDatabase) {
 		this.cfg = cfg
@@ -156,6 +162,7 @@ export class App {
 		document.title = this.cfg.title
 		const canvas = canvas_el ?? make_canvas()
 		this.gfx = new Gfx(canvas)
+		this.gfx.set_atlas(this.db.data.atlas, this.db.data.atlas_images)
 		this.renderer = render.new_renderer(this.gfx, this.db)
 		this.renderer.atlas_on = this.cfg.atlas
 		audio.start()
@@ -201,6 +208,11 @@ export class App {
 		const bg = this.cfg.background
 		gfx.begin(w.x, w.y, Math.min(window.devicePixelRatio || 1, MAX_DPR), bg)
 		this.renderer.base_clip = new render.Rect(this.fit.area_pos.x, this.fit.area_pos.y, this.fit.area_size.x, this.fit.area_size.y)
+		const wd = this.world_draw
+		if (wd !== null) {
+			const scene = this.scene
+			this.renderer.world_hook = () => wd(this.world_data, scene, gfx.canvas.width, gfx.canvas.height)
+		}
 		this.renderer.draw_scene(this.scene, this.fit.to_window())
 		this.draw_fade()
 		this.draw_bars()

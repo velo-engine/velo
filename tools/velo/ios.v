@@ -39,7 +39,7 @@ fn build_ios(home string, p Project, o MobileOptions, sim bool) {
 			'-isysroot', capture(xcrun, ['--sdk', sdk, '--show-sdk-path'])]
 		dir:     p.build_dir(if sim { 'ios-sim' } else { 'ios' })
 	}
-	prepare_mobile_build(home, p)
+	gen := prepare_mobile_build(home, p)
 	os.mkdir_all(os.join_path(b.dir, 'obj')) or { fail(err.msg()) }
 
 	step('building ${p.name} for ${if sim { 'the iOS Simulator' } else { 'iOS' }} (${if o.release {
@@ -49,7 +49,7 @@ fn build_ios(home string, p Project, o MobileOptions, sim bool) {
 	}})')
 	app := if sim && o.output != '' { o.output } else { os.join_path(b.dir, '${p.bin}.app') }
 	b.compile(home, os.join_path(app, p.bin))
-	b.bundle(app)
+	b.bundle(app, gen)
 	if sim {
 		must('codesign', ['--force', '--sign', '-', '--timestamp=none', app])
 		step('built ${app}')
@@ -193,6 +193,12 @@ fn (b IosBuild) find_ios_frameworks() ([]string, []string, []string) {
 	if has_gma {
 		extra_ld << ['-ObjC', '-lc++', '-framework', 'JavaScriptCore', '-framework', 'WebKit', '-framework', 'StoreKit',
 			'-Wl,-rpath,/usr/lib/swift', '-Wl,-rpath,@executable_path/Frameworks']
+		if b.sim {
+			// The simulator slice of GoogleMobileAds does not autolink the Swift runtime: link it from the SDK's .tbd
+			// stubs, searched before the toolchain dirs (whose copies lack _swift_unknownObjectRetain/Release).
+			sdk_swift := os.join_path(b.target[b.target.len - 1], 'usr', 'lib', 'swift')
+			extra_ld << ['-L', sdk_swift, '-lswiftCore', '-lswift_Concurrency']
+		}
 		xcode_dev := capture('xcode-select', ['-p'])
 		for sub in ['swift', 'swift-5.0'] {
 			swift_lib := os.join_path(xcode_dev, 'Toolchains', 'XcodeDefault.xctoolchain', 'usr', 'lib', sub, b.sdk)
@@ -344,7 +350,7 @@ fn insert_before_return(src string, fn_head string, ret string, code string) str
 
 // ---------- bundle ----------
 
-fn (b IosBuild) bundle(app string) {
+fn (b IosBuild) bundle(app string, gen []GenFile) {
 	p := b.p
 	assets := os.join_path(app, 'assets')
 	os.rmdir_all(assets) or {}
@@ -353,6 +359,7 @@ fn (b IosBuild) bundle(app string) {
 		os.mkdir_all(os.dir(dst)) or { fail(err.msg()) }
 		os.cp(os.join_path(p.assets_dir(), rel), dst) or { fail(err.msg()) }
 	}
+	copy_gen_files(gen, assets)
 	plist := os.join_path(app, 'Info.plist')
 	os.write_file(plist, b.info_plist()) or { fail(err.msg()) }
 	if p.icon != '' {
@@ -519,8 +526,8 @@ fn (b IosBuild) sign_device(app string) {
 	decoded := os.join_path(b.dir, 'profile.plist')
 	os.write_file(decoded, capture('security', ['cms', '-D', '-i', profile])) or { fail(err.msg()) }
 	ents := os.join_path(b.dir, 'entitlements.plist')
-	os.write_file(ents, capture('/usr/libexec/PlistBuddy', ['-x', '-c', 'Print :Entitlements',
-		decoded])) or { fail(err.msg()) }
+	xml := capture('/usr/libexec/PlistBuddy', ['-x', '-c', 'Print :Entitlements', decoded])
+	os.write_file(ents, expand_wildcard_entitlements(xml, b.p.id)) or { fail(err.msg()) }
 	os.cp(profile, os.join_path(app, 'embedded.mobileprovision')) or { fail(err.msg()) }
 	step('signing with "${identity}" and ${os.file_name(profile)}')
 	mut sign_args := ['--force', '--sign', identity, '--entitlements', ents]
@@ -531,6 +538,19 @@ fn (b IosBuild) sign_device(app string) {
 	}
 	sign_args << app
 	must('codesign', sign_args)
+}
+
+// expand_wildcard_entitlements replaces the wildcard app ID of a profile ("TEAMID.*") with "TEAMID.<id>"
+// everywhere it appears. A profile only states what it allows; the signature must name the app itself,
+// or the App Store rejects the upload (error 90046).
+fn expand_wildcard_entitlements(xml string, id string) string {
+	app_id :=
+		xml.all_after('<key>application-identifier</key>').all_after('<string>').all_before('</string>')
+	if !app_id.ends_with('*') {
+		return xml
+	}
+	team := app_id.all_before('.')
+	return xml.replace('<string>${app_id}</string>', '<string>${team}.${id}</string>')
 }
 
 fn default_identity(release bool) string {
