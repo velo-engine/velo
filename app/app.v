@@ -80,7 +80,6 @@ mut:
 	reload_timer   f32
 	fps            f32
 	safe_timer     f32
-	gc_timer       f32
 }
 
 // new opens the AssetDatabase and registers built-in components. Call app.register[T]() for the game's components,
@@ -199,6 +198,12 @@ pub fn (mut a App) run() {
 		a.ctx.window.gl.major_version = 3
 		a.ctx.window.gl.minor_version = 0
 	}
+	$if android {
+		// V's SIGSEGV handler prints to stderr (not in logcat) and calls exit() inside the signal handler, which
+		// deadlocks on Android: a crash became a black screen that never closed, with no tombstone and no report
+		// in the Play Console. The system's handler logs the native stack and closes the app.
+		C.signal(C.SIGSEGV, C.SIG_DFL)
+	}
 	precise_timers(true) // Windows: 1 ms sleep granularity for gg's frame pacing (timer_windows.c.v)
 	android_gc_pause() // resumed in on_init, once gg's font is pinned
 	a.ctx.run()
@@ -302,13 +307,9 @@ fn on_frame(mut a App) {
 			a.check_hot_reload()
 		}
 	}
-	$if android {
-		a.gc_timer += dt
-		if a.gc_timer >= 1.0 {
-			a.gc_timer = 0
-			android_gc_collect()
-		}
-	}
+	// No collection is forced here: Boehm collects by itself when the allocations call for it. A full collection
+	// every second stopped every thread (render and audio) each time: with image pixels in the GC heap (see
+	// render/image_decode_impl.c) that was 300+ ms on a low-end phone, a hitch every second and the sound cut.
 }
 
 // end_with_world: gg's end of frame, with the 3D world drawn between the 2D world (sgl layer 0) and the HUD

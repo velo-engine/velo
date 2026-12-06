@@ -218,3 +218,25 @@ fn test_label_outline() {
 	assert b.lines == ['HP: 100 / 100']
 	assert b.size == 16
 }
+
+// outline_plan: the outline of a label is drawn with a bounded number of copies (it once drew up to 256 per
+// label per frame), solid at every ring and never sparser than 8 copies.
+fn test_outline_plan_is_bounded() {
+	assert render.outline_plan(0, 40).rings == 0
+	// thin outline on small text: few, small rings
+	thin := render.outline_plan(1.5, 16)
+	assert thin.rings <= 2 && thin.samples[0] == 8 && thin.samples[thin.rings - 1] <= 16
+	// thick outline on big retina text (the case that drew 8 rings x 32 copies)
+	thick := render.outline_plan(14, 96)
+	assert thick.rings >= 2 && thick.rings <= 3
+	mut total := 0
+	for i in 0 .. thick.rings {
+		assert thick.samples[i] >= 8 && thick.samples[i] <= 16
+		total += thick.samples[i]
+	}
+	assert total <= 48
+	// copies stay closer than half a glyph stroke on the outer ring, so the band has no gaps
+	stroke := f32(96) * 0.12
+	outer := thick.samples[thick.rings - 1]
+	assert 2 * 3.14159 * 14 / f32(outer) <= stroke
+}
