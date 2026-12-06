@@ -9,11 +9,11 @@ import os
 
 struct DesktopOptions {
 mut:
-	debug  bool // no -prod
+	debug    bool // no -prod
 	zip      bool
 	optimize bool = true // optimized PNGs (velo.toml [build] optimize_png can turn it off)
-	output string // output directory (default build/desktop)
-	v_args []string // anything else goes to `v`
+	output   string   // output directory (default build/desktop)
+	v_args   []string // anything else goes to `v`
 }
 
 fn parse_desktop_options(args []string) DesktopOptions {

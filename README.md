@@ -1222,6 +1222,38 @@ Why: on Android (BlueStacks, arm64) `examples/bench` with 20000 sprites on 16 al
 frame, against 19.6 ms on one texture; with the atlas both take 18.4 ms. On desktop and the iOS Simulator the
 difference was only about 5%, so this matters most on phones.
 
+## PNG optimization
+
+`velo build` (every target) ships an optimized copy of each PNG, the texture atlas pages included; the files in
+`assets/` are never changed. The optimizer is built into velo (no pngquant/oxipng needed) and decodes each image the
+way the engine does, then writes the smallest PNG that holds it:
+
+- **lossless**: the smallest color type that holds the pixels exactly (palette of 1/2/4/8 bits, gray, gray+alpha,
+  RGB or RGBA), the best row filters, the strongest deflate of miniz; metadata chunks are dropped.
+- **lossy**, only for images with more than 256 colors: a 256-color palette, kept only when the whole image *and*
+  every 16x16 tile of it stay above a quality bar (PSNR over the visible pixels, default 40 dB), so flat sprites, UI
+  and pixel art shrink while gradients and photos that would band stay lossless.
+
+Every result is decoded again and checked before it is used, and a file is only replaced when it gets smaller. Copies
+are cached in `build/.cache/png/` by content, so a build only optimizes the images that changed. `velo run` ships the
+originals (faster iteration) unless given `--optimize`; `velo build --no-optimize` ships them too. Settings:
+
+```toml
+[build]
+optimize_png = true     # false: ship the PNGs as they are
+png_lossy = true        # false: lossless only (pixels stay exactly the same)
+png_min_psnr = 40.0     # quality bar of the palette, in dB; higher keeps more detail (45 and up: invisible)
+```
+
+To shrink the source files themselves (e.g. before committing art), `velo optimize` rewrites PNGs in place, with the
+same settings:
+
+```bash
+velo optimize -n                    # dry run on the assets/ of the project here: what each file would become
+velo optimize                       # rewrite them
+velo optimize assets/ui --lossless  # files or folders; --min-psnr 45 for a stricter bar
+```
+
 ## Shipping a desktop game
 
 ```bash
@@ -1267,7 +1299,8 @@ and `input.mouse` work), and hot reload is off. The window is the whole screen, 
 
 - **Android** is built with [vab](https://github.com/vlang/vab) (`v install vab && v -prod ~/.vmodules/vab`),
   plus the Android SDK, NDK and a JDK. Android Studio installs all three; velo uses its bundled JDK when `JAVA_HOME` is unset.
-  The APK contains `assets/` and a file list (`velo_assets.txt`); on first launch after an install they are copied
+  The APK contains `assets/` (with optimized PNGs: staged in `build/android/stage/`) and a file list
+  (`velo_assets.txt`); on first launch after an install they are copied
   to the app's internal storage, because the asset database works on real files.
   Debug builds are signed with a debug key; set `android.keystore` in `velo.toml` for release signing.
 - **iOS** needs macOS with Xcode. velo compiles the C that V generates with the Xcode toolchain (V's own iOS

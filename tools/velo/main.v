@@ -161,13 +161,13 @@ fn split_dir(args []string) (string, []string) {
 
 struct MobileOptions {
 mut:
-	run     bool
-	release bool
-	aab     bool
+	run      bool
+	release  bool
+	aab      bool
 	map      bool
 	optimize bool // optimized PNGs: on for `build`, off for `run` unless --optimize
-	output  string
-	device  string
+	output   string
+	device   string
 }
 
 fn parse_mobile_options(cmd string, args []string) MobileOptions {

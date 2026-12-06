@@ -20,11 +20,11 @@ struct AssetOptimizer {
 	opts    PngOptions
 	cache   string
 mut:
-	files  int // PNGs looked at
+	files   int // PNGs looked at
 	smaller int // PNGs shipped optimized
-	lossy  int // ... of which with a palette (newly optimized only; cached ones are not counted)
-	before i64
-	after  i64
+	lossy   int // ... of which with a palette (newly optimized only; cached ones are not counted)
+	before  i64
+	after   i64
 }
 
 fn new_asset_optimizer(p Project, enabled bool) AssetOptimizer {
@@ -108,6 +108,25 @@ fn human_size(b i64) string {
 	return '${b} B'
 }
 
+// skip_optimize_path: hidden folders, the assets/library/ cache, and build output (a build/ folder that is not
+// inside an assets/ folder: `velo optimize examples` must not rewrite examples/*/build/). `rel` is the path of a
+// file found in the folder `root`.
+fn skip_optimize_path(root string, rel string) bool {
+	mut prev := os.file_name(os.real_path(root))
+	mut in_assets := prev == 'assets'
+	for part in rel.split('/').filter(it != '') {
+		if part.starts_with('.') || (part == 'library' && prev == 'assets')
+			|| (part == 'build' && !in_assets) {
+			return true
+		}
+		if part == 'assets' {
+			in_assets = true
+		}
+		prev = part
+	}
+	return false
+}
+
 // optimize_cmd: `velo optimize [paths...] [--lossless] [--min-psnr N] [--dry-run]` — rewrites PNG files in place
 // when the optimized file is smaller. Paths are files or folders (searched recursively); none means the assets/
 // of the project in the current folder. Hidden folders and the assets/library/ cache are skipped.
@@ -153,6 +172,7 @@ fn optimize_cmd(args []string) int {
 				paths << a
 			}
 		}
+
 		i++
 	}
 	if paths.len == 0 {
@@ -182,7 +202,7 @@ fn optimize_cmd(args []string) int {
 		if os.is_dir(p) {
 			for f in os.walk_ext(p, '') {
 				rel := f.all_after(p).replace('\\', '/')
-				if f.to_lower().ends_with('.png') && !rel.split('/').any(it.starts_with('.') || it == 'library') {
+				if f.to_lower().ends_with('.png') && !skip_optimize_path(p, rel) {
 					files << f
 				}
 			}
@@ -193,7 +213,11 @@ fn optimize_cmd(args []string) int {
 		}
 	}
 	files.sort()
-	mode := if opts.lossy { 'lossless, or a 256-color palette at >= ${opts.min_psnr:.1f} dB' } else { 'lossless only' }
+	mode := if opts.lossy {
+		'lossless, or a 256-color palette at >= ${opts.min_psnr:.1f} dB'
+	} else {
+		'lossless only'
+	}
 	step('optimizing ${files.len} PNG files (${mode})${if dry { ', dry run' } else { '' }}')
 	mut before := i64(0)
 	mut after := i64(0)

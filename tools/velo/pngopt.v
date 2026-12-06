@@ -82,7 +82,9 @@ fn optimize_png(orig []u8, o PngOptions) !PngResult {
 	} else {
 		best = encode_truecolor(w, h, rgba, opaque, gray)
 		if o.lossy {
-			pal, m := quantize(hist, 256, o.min_psnr - hopeless_db) or { []u32{}, map[u32]u32{} }
+			pal, m := quantize(hist, 256, o.min_psnr - hopeless_db) or {
+				[]u32{}, map[u32]u32{}
+			}
 			psnr := if pal.len > 0 { quality_ok(w, h, rgba, m, o.min_psnr) or { 0.0 } } else { 0.0 }
 			if psnr > 0 {
 				cand := encode_indexed(w, h, rgba, pal, m)
@@ -121,7 +123,8 @@ fn optimize_png(orig []u8, o PngOptions) !PngResult {
 
 @[inline]
 fn pix(rgba []u8, i int) u32 {
-	return u32(rgba[i * 4]) << 24 | u32(rgba[i * 4 + 1]) << 16 | u32(rgba[i * 4 + 2]) << 8 | u32(rgba[i * 4 + 3])
+	return u32(rgba[i * 4]) << 24 | u32(rgba[i * 4 + 1]) << 16 | u32(rgba[i * 4 + 2]) << 8 | u32(rgba[
+		i * 4 + 3])
 }
 
 // is_optimizable_png: a PNG that is not animated (an APNG keeps its frames: we would drop them).
@@ -157,7 +160,13 @@ fn order_palette(colors []u32, hist map[u32]int) []u32 {
 		if na != nb {
 			return if na > nb { -1 } else { 1 }
 		}
-		return if *a < *b { -1 } else if *a > *b { 1 } else { 0 }
+		return if *a < *b {
+			-1
+		} else if *a > *b {
+			1
+		} else {
+			0
+		}
 	})
 	return pal
 }
@@ -244,6 +253,7 @@ fn encode_truecolor(w int, h int, rgba []u8, opaque bool, gray bool) []u8 {
 			raw = rgba.clone()
 		}
 	}
+
 	return encode_png(w, h, color_type, 8, channels, raw, stride, []u8{}, []u8{})
 }
 
@@ -367,7 +377,8 @@ struct QBox {
 fn quantize(hist map[u32]int, k int, give_up_psnr f64) ?([]u32, map[u32]u32) {
 	mut colors := []QColor{cap: hist.len}
 	for c, n in hist {
-		colors << QColor{c, n, [int(c >> 24), int((c >> 16) & 0xff), int((c >> 8) & 0xff), int(c & 0xff)]!}
+		colors << QColor{c, n, [int(c >> 24), int((c >> 16) & 0xff), int((c >> 8) & 0xff),
+			int(c & 0xff)]!}
 	}
 	// median cut
 	mut boxes := [make_box(mut colors, 0, colors.len)]
