@@ -16,6 +16,7 @@ import hash.crc32
 
 const png_signature = [u8(0x89), `P`, `N`, `G`, 0x0d, 0x0a, 0x1a, 0x0a]
 const tile_size = 16
+const hopeless_db = 4.0 // median cut this far below the bar: k-means will not make it, give up early
 const tile_slack_db = 6.0 // a tile may be this much below the bar (4x the error) — dithering-free banding stays local
 
 struct PngOptions {
@@ -81,8 +82,8 @@ fn optimize_png(orig []u8, o PngOptions) !PngResult {
 	} else {
 		best = encode_truecolor(w, h, rgba, opaque, gray)
 		if o.lossy {
-			pal, m := quantize(hist, 256)
-			psnr := quality_ok(w, h, rgba, m, o.min_psnr) or { 0.0 }
+			pal, m := quantize(hist, 256, o.min_psnr - hopeless_db) or { []u32{}, map[u32]u32{} }
+			psnr := if pal.len > 0 { quality_ok(w, h, rgba, m, o.min_psnr) or { 0.0 } } else { 0.0 }
 			if psnr > 0 {
 				cand := encode_indexed(w, h, rgba, pal, m)
 				if cand.len < best.len {
@@ -361,8 +362,9 @@ struct QBox {
 	axis  int // channel of the largest spread
 }
 
-// quantize makes a palette of at most `k` colors from a histogram and the mapping of every color to its entry.
-fn quantize(hist map[u32]int, k int) ([]u32, map[u32]u32) {
+// quantize makes a palette of at most `k` colors from a histogram and the mapping of every color to its entry;
+// none when the median cut alone is below `give_up_psnr` (k-means then rarely gains enough, and is the slow part).
+fn quantize(hist map[u32]int, k int, give_up_psnr f64) ?([]u32, map[u32]u32) {
 	mut colors := []QColor{cap: hist.len}
 	for c, n in hist {
 		colors << QColor{c, n, [int(c >> 24), int((c >> 16) & 0xff), int((c >> 8) & 0xff), int(c & 0xff)]!}
@@ -382,28 +384,61 @@ fn quantize(hist map[u32]int, k int) ([]u32, map[u32]u32) {
 		b := boxes[worst]
 		axis := b.axis
 		mut part := unsafe { colors[b.start..b.end] } // sorts that range of `colors` in place
-		part.sort_with_compare(fn [axis] (x &QColor, y &QColor) int {
-			return x.v[axis] - y.v[axis]
-		})
-		mut total := 0
+		sort_by_channel(mut part, axis)
+		// cut where the two halves have the least total squared error (over all channels)
+		mut tot_n := 0.0
+		mut tot_s := [4]f64{}
+		mut tot_q := 0.0
 		for c in part {
-			total += c.n
+			tot_n += c.n
+			for ch in 0 .. 4 {
+				x := f64(c.v[ch])
+				tot_s[ch] += x * c.n
+				tot_q += x * x * c.n
+			}
 		}
-		mut acc := 0
+		mut acc_n := 0.0
+		mut acc_s := [4]f64{}
+		mut acc_q := 0.0
 		mut cut := b.start + 1
+		mut best_sse := math.max_f64
 		for i in b.start .. b.end - 1 {
-			acc += colors[i].n
-			cut = i + 1
-			if acc * 2 >= total {
-				break
+			c := colors[i]
+			acc_n += c.n
+			for ch in 0 .. 4 {
+				x := f64(c.v[ch])
+				acc_s[ch] += x * c.n
+				acc_q += x * x * c.n
+			}
+			if colors[i + 1].v[axis] == c.v[axis] {
+				continue // cut only between different values of the axis
+			}
+			rest_n := tot_n - acc_n
+			mut sse := acc_q + (tot_q - acc_q)
+			for ch in 0 .. 4 {
+				rs := tot_s[ch] - acc_s[ch]
+				sse -= acc_s[ch] * acc_s[ch] / acc_n + rs * rs / rest_n
+			}
+			if sse < best_sse {
+				best_sse = sse
+				cut = i + 1
 			}
 		}
 		boxes[worst] = make_box(mut colors, b.start, cut)
 		boxes << make_box(mut colors, cut, b.end)
 	}
 	mut pal := [][4]f64{}
+	mut cut_err := 0.0
+	mut pixels := 0
 	for b in boxes {
 		pal << mean_of(colors[b.start..b.end])
+		cut_err += b.err
+	}
+	for c in colors {
+		pixels += c.n
+	}
+	if psnr_of(cut_err, pixels) < give_up_psnr {
+		return none
 	}
 	// k-means refinement
 	mut assign := []int{len: colors.len}
@@ -443,6 +478,22 @@ fn quantize(hist map[u32]int, k int) ([]u32, map[u32]u32) {
 		used[e] += c.n
 	}
 	return order_palette(used.keys(), used), mapping
+}
+
+// sort_by_channel orders colors by one channel (a counting sort: the values are bytes).
+fn sort_by_channel(mut part []QColor, ch int) {
+	mut start := []int{len: 257}
+	for c in part {
+		start[c.v[ch] + 1]++
+	}
+	for i in 1 .. 257 {
+		start[i] += start[i - 1]
+	}
+	src := part.clone()
+	for c in src {
+		part[start[c.v[ch]]] = c
+		start[c.v[ch]]++
+	}
 }
 
 fn make_box(mut colors []QColor, start int, end int) QBox {
