@@ -25,7 +25,8 @@ fn find_emcc() string {
 
 fn build_web(home string, p Project, o MobileOptions) {
 	emcc := find_emcc()
-	gen := prepare_mobile_build(home, p)
+	mut opt := new_asset_optimizer(p, o.optimize)
+	gen := prepare_mobile_build(home, p, mut opt)
 	if uses_physics(p) {
 		fail('velo.physics is not supported on the web yet (Box2D is not built for Emscripten)')
 	}
@@ -56,9 +57,10 @@ fn build_web(home string, p Project, o MobileOptions) {
 	for rel in packaged_assets(p) {
 		dst := os.join_path(staged, rel)
 		os.mkdir_all(os.dir(dst)) or { fail(err.msg()) }
-		os.cp(os.join_path(p.assets_dir(), rel), dst) or { fail(err.msg()) }
+		os.cp(opt.shipped(os.join_path(p.assets_dir(), rel)), dst) or { fail(err.msg()) }
 	}
 	copy_gen_files(gen, staged)
+	opt.report()
 
 	optimize := if o.release { '-O3' } else { '-O2' }
 	cflags := [

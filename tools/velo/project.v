@@ -14,6 +14,10 @@ struct Project {
 	orientation string // landscape | portrait | any (iOS; Android follows the device)
 	icon        string // absolute path to a square PNG (1024x1024 recommended), or ''
 	exclude     []string // [build] exclude: extra asset patterns (glob, on the path or the file name) not to ship
+	// [build] PNG optimization of the shipped copies (see optimize.v)
+	optimize_png bool = true
+	png_lossy    bool = true
+	png_min_psnr f64  = 40.0
 	// [android]
 	keystore       string
 	keystore_alias string
@@ -64,6 +68,9 @@ fn load_project(dir string) Project {
 		orientation:    str('app.orientation', 'landscape')
 		icon:           path('app.icon')
 		exclude:        doc.value('build.exclude').default_to(toml.Any([]toml.Any{})).array().map(it.string())
+		optimize_png:   doc.value('build.optimize_png').default_to(true).bool()
+		png_lossy:      doc.value('build.png_lossy').default_to(true).bool()
+		png_min_psnr:   doc.value('build.png_min_psnr').default_to(40.0).f64()
 		keystore:       path('android.keystore')
 		keystore_alias: str('android.keystore_alias', '')
 		min_sdk:        doc.value('android.min_sdk').default_to(0).int()
@@ -78,6 +85,9 @@ fn load_project(dir string) Project {
 	}
 	if p.id.split('.').len < 2 || p.id.split('.').any(it == '' || !it[0].is_letter()) {
 		fail('velo.toml: app.id must look like com.company.game (got "${p.id}")')
+	}
+	if p.png_min_psnr < 20 || p.png_min_psnr > 99 {
+		fail('velo.toml: build.png_min_psnr must be between 20 and 99 dB (got ${p.png_min_psnr})')
 	}
 	if p.icon != '' && !os.is_file(p.icon) {
 		fail('velo.toml: icon "${p.icon}" not found')

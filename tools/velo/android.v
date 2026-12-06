@@ -217,19 +217,35 @@ fn build_android(home string, p Project, o MobileOptions) {
 	ensure_vactivity(vab)
 	load_android_env(p)
 	ensure_java_home()
-	gen := prepare_mobile_build(home, p)
+	mut opt := new_asset_optimizer(p, o.optimize)
+	gen := prepare_mobile_build(home, p, mut opt)
 	install_module_android_glue(p)
 
 	build_dir := p.build_dir('android')
 	extra := os.join_path(build_dir, 'apk_assets')
 	os.rmdir_all(extra) or {}
 	os.mkdir_all(extra) or { fail(err.msg()) }
+	// vab packages the assets/ folder of its working directory. With optimized PNGs that is a staged copy of the
+	// packaged assets (build/android/stage/assets/), otherwise the project's own folder.
+	mut workdir := p.dir
+	stage := os.join_path(build_dir, 'stage')
+	os.rmdir_all(stage) or {}
+	if opt.enabled {
+		workdir = stage
+	}
 	mut manifest := []string{}
 	for rel in packaged_assets(p) {
+		src := opt.shipped(os.join_path(p.assets_dir(), rel))
+		if opt.enabled {
+			dst := os.join_path(stage, 'assets', rel)
+			os.mkdir_all(os.dir(dst)) or { fail(err.msg()) }
+			os.cp(src, dst) or { fail('copy ${rel}: ${err}') }
+		}
 		// the hash makes the manifest (and so the app's re-extraction check) change whenever any file does
-		data := os.read_bytes(os.join_path(p.assets_dir(), rel)) or { fail(err.msg()) }
+		data := os.read_bytes(src) or { fail(err.msg()) }
 		manifest << '${data.len} ${fnv1a.sum64(data).hex()} ${rel}'
 	}
+	opt.report()
 	// the texture atlases are not in the project's assets/: they go into the APK from the extra folder
 	copy_gen_files(gen, extra)
 	for g in gen {
@@ -289,8 +305,8 @@ fn build_android(home string, p Project, o MobileOptions) {
 	}
 	args << p.dir
 	step('building ${p.name} for Android (${if o.release { 'release' } else { 'debug' }})')
-	// vab also packages an assets/ folder found in the working directory: make that the project's own.
-	os.chdir(p.dir) or { fail(err.msg()) }
+	// vab also packages an assets/ folder found in the working directory (see workdir above).
+	os.chdir(workdir) or { fail(err.msg()) }
 	if run(vab, args) != 0 {
 		fail('Android build failed — `velo doctor` checks the SDK/NDK/Java setup')
 	}

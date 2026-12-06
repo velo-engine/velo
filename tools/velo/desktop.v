@@ -10,7 +10,8 @@ import os
 struct DesktopOptions {
 mut:
 	debug  bool // no -prod
-	zip    bool
+	zip      bool
+	optimize bool = true // optimized PNGs (velo.toml [build] optimize_png can turn it off)
 	output string // output directory (default build/desktop)
 	v_args []string // anything else goes to `v`
 }
@@ -25,6 +26,12 @@ fn parse_desktop_options(args []string) DesktopOptions {
 			}
 			'--zip' {
 				o.zip = true
+			}
+			'--optimize' {
+				o.optimize = true
+			}
+			'--no-optimize' {
+				o.optimize = false
 			}
 			'--release' {} // desktop builds are optimized unless --debug
 			'-o' {
@@ -57,17 +64,19 @@ fn shipped_assets(p Project) []string {
 	})
 }
 
-// copy_assets copies the shipped assets and the generated files (texture atlases) into `dest`.
-fn copy_assets(p Project, gen []GenFile, dest string) (int, i64) {
+// copy_assets copies the shipped assets (their optimized copies, see optimize.v) and the generated files (texture
+// atlases) into `dest`.
+fn copy_assets(p Project, gen []GenFile, dest string, mut opt AssetOptimizer) (int, i64) {
 	mut count := 0
 	mut bytes := i64(0)
 	root := p.assets_dir()
 	for rel in shipped_assets(p) {
 		dst := os.join_path(dest, rel)
+		src := opt.shipped(os.join_path(root, rel))
 		os.mkdir_all(os.dir(dst)) or { fail(err.msg()) }
-		os.cp(os.join_path(root, rel), dst) or { fail('copy ${rel}: ${err}') }
+		os.cp(src, dst) or { fail('copy ${rel}: ${err}') }
 		count++
-		bytes += os.file_size(os.join_path(root, rel))
+		bytes += os.file_size(src)
 	}
 	copy_gen_files(gen, dest)
 	for g in gen {
@@ -93,7 +102,8 @@ fn build_desktop(home string, dir string, rest []string) int {
 	if assetdb(home, p.assets_dir(), ['check']) != 0 {
 		fail('fix the asset errors above before building (see `velo assets check`)')
 	}
-	gen := build_atlases(home, p)
+	mut opt := new_asset_optimizer(p, o.optimize)
+	gen := build_atlases(home, p, mut opt)
 	out := if o.output != '' { o.output } else { p.build_dir('desktop') }
 	stage := os.join_path(out, '.stage')
 	os.rmdir_all(stage) or {}
@@ -121,10 +131,11 @@ fn build_desktop(home string, dir string, rest []string) int {
 
 	mut pkg := ''
 	if host_os() == 'macos' {
-		pkg = package_macos(p, gen, out, exe)
+		pkg = package_macos(p, gen, out, exe, mut opt)
 	} else {
-		pkg = package_folder(p, gen, out, exe, exe_name)
+		pkg = package_folder(p, gen, out, exe, exe_name, mut opt)
 	}
+	opt.report()
 	os.rmdir_all(stage) or {}
 	if o.zip {
 		pkg = make_zip(p, out, pkg)
@@ -133,18 +144,18 @@ fn build_desktop(home string, dir string, rest []string) int {
 	return 0
 }
 
-fn package_folder(p Project, gen []GenFile, out string, exe string, exe_name string) string {
+fn package_folder(p Project, gen []GenFile, out string, exe string, exe_name string, mut opt AssetOptimizer) string {
 	dest := os.join_path(out, p.bin)
 	os.rmdir_all(dest) or {}
 	os.mkdir_all(dest) or { fail(err.msg()) }
 	os.cp(exe, os.join_path(dest, exe_name)) or { fail(err.msg()) }
 	os.chmod(os.join_path(dest, exe_name), 0o755) or {}
-	n, bytes := copy_assets(p, gen, os.join_path(dest, 'assets'))
+	n, bytes := copy_assets(p, gen, os.join_path(dest, 'assets'), mut opt)
 	step('packaged ${n} assets (${bytes / 1024} KB)')
 	return dest
 }
 
-fn package_macos(p Project, gen []GenFile, out string, exe string) string {
+fn package_macos(p Project, gen []GenFile, out string, exe string, mut opt AssetOptimizer) string {
 	app := os.join_path(out, '${p.name}.app')
 	os.rmdir_all(app) or {}
 	macos_dir := os.join_path(app, 'Contents', 'MacOS')
@@ -153,7 +164,7 @@ fn package_macos(p Project, gen []GenFile, out string, exe string) string {
 	os.mkdir_all(res) or { fail(err.msg()) }
 	os.cp(exe, os.join_path(macos_dir, p.bin)) or { fail(err.msg()) }
 	os.chmod(os.join_path(macos_dir, p.bin), 0o755) or {}
-	n, bytes := copy_assets(p, gen, os.join_path(res, 'assets'))
+	n, bytes := copy_assets(p, gen, os.join_path(res, 'assets'), mut opt)
 	step('packaged ${n} assets (${bytes / 1024} KB)')
 	icon := if p.icon != '' { make_icns(p.icon, res, out) } else { '' }
 	os.write_file(os.join_path(app, 'Contents', 'Info.plist'), macos_plist(p, icon)) or { fail(err.msg()) }

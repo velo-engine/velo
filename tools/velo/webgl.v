@@ -201,6 +201,7 @@ fn (b WebglBuild) build_assets() string {
 // and drops the files that are no longer assets. It returns the number of assets.
 fn (b WebglBuild) sync_assets() int {
 	assets_out := os.join_path(b.out_dir, 'assets')
+	mut opt := new_asset_optimizer(b.p, b.o.optimize)
 	mut entries := []string{}
 	mut keep := {
 		'assets.json': true
@@ -209,16 +210,18 @@ fn (b WebglBuild) sync_assets() int {
 		if rel.ends_with('.meta') {
 			continue
 		}
-		src := os.join_path(b.p.assets_dir(), rel)
+		orig := os.join_path(b.p.assets_dir(), rel)
+		src := opt.shipped(orig)
 		dst := os.join_path(assets_out, rel)
 		os.mkdir_all(os.dir(dst)) or { fail(err.msg()) }
 		os.cp(src, dst) or { fail(err.msg()) }
 		keep[rel] = true
-		entries << manifest_entry(src, rel)
+		entries << manifest_entry(orig, src, rel)
 	}
 	// the texture atlases: their pages are not assets, assets.json lists them apart (see Gfx.atlas_slot)
-	gen := build_atlases(b.home, b.p)
+	gen := build_atlases(b.home, b.p, mut opt)
 	copy_gen_files(gen, assets_out)
+	opt.report()
 	for g in gen {
 		keep[g.rel] = true
 	}
@@ -329,8 +332,9 @@ fn (b WebglBuild) sources_stamps() (string, string) {
 	return code.join('|'), assets.join('|')
 }
 
-// manifest_entry describes one asset for the runtime: ID, kind and settings from its .meta, references.
-fn manifest_entry(path string, rel string) string {
+// manifest_entry describes one asset for the runtime: ID, kind and settings from its .meta, references; size and
+// hash are those of the shipped file (`shipped`: its optimized copy, or `path` itself).
+fn manifest_entry(path string, shipped string, rel string) string {
 	meta := os.read_file(path + '.meta') or {
 		fail('${rel}.meta is missing (run `velo assets check`)')
 	}
@@ -351,7 +355,7 @@ fn manifest_entry(path string, rel string) string {
 			else { settings << '${json_str(key)}: ${json_str(val)}' }
 		}
 	}
-	data := os.read_bytes(path) or { fail(err.msg()) }
+	data := os.read_bytes(shipped) or { fail(err.msg()) }
 	mut deps := []string{}
 	if kind in ['scene', 'text'] {
 		src := data.bytestr()

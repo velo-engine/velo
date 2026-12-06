@@ -39,7 +39,7 @@ fn uses_physics(p Project) bool {
 
 // prepare_mobile_build runs the steps every packaged build needs before compiling. Returns the generated files
 // to ship with the assets (the texture atlases).
-fn prepare_mobile_build(home string, p Project) []GenFile {
+fn prepare_mobile_build(home string, p Project, mut opt AssetOptimizer) []GenFile {
 	// Opening the database creates any missing .meta files — the packaged copy is read-only, so the IDs
 	// must exist (and be committed) before packaging. `check` also stops the build on broken references.
 	step('checking assets')
@@ -49,7 +49,7 @@ fn prepare_mobile_build(home string, p Project) []GenFile {
 	if uses_physics(p) {
 		ensure_box2d(home)
 	}
-	return build_atlases(home, p)
+	return build_atlases(home, p, mut opt)
 }
 
 // packaged_assets lists the asset files to ship, relative to assets/ with '/' separators (hidden files, the
