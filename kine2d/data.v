@@ -25,6 +25,27 @@ pub mut:
 	scale_y  f32 = 1
 }
 
+// IkConstraint — turns a chain of one or two bones so the chain's tip reaches a target bone, applied to the pose
+// every frame after the keys (top-level "ik" array of the skeleton, in order). Kine2D bones have no length, so the
+// tip is the pivot of `end` (default: the first bone whose parent is the last bone of the chain).
+//
+//   "ik": [{"name": "leg_r", "bones": ["thigh_r", "shin_r"], "end": "foot_r", "target": "foot_r_ik",
+//           "mix": 1, "bendPositive": false, "alignEnd": true}]
+//
+// `bend`: 1 puts the middle joint clockwise (on screen, y down) of the root -> target line, -1 the other side.
+// `align_end`: the end bone takes the target bone's rotation (a foot that stays flat on the ground).
+// Kine2D.set_ik_target / set_ik_mix override the target and mix at runtime.
+pub struct IkConstraint {
+pub mut:
+	name      string
+	bones     []string // one bone (aim) or two (upper, lower), by name
+	end       string
+	target    string
+	mix       f32 = 1 // 0 = the keyed pose, 1 = fully solved
+	bend      int = 1
+	align_end bool
+}
+
 pub struct Mesh {
 pub mut:
 	vertices   []f32 // x0, y0, x1, y1, ... (pixels, before the attachment scale)
@@ -147,6 +168,7 @@ pub mut:
 	active_skin   string
 	animations    map[string]Animation
 	names         []string // animation names in file order
+	ik            []IkConstraint
 }
 
 pub fn (s &SkeletonData) find_skin(key string) ?Skin {
@@ -250,6 +272,10 @@ pub fn parse_skeleton(src string) !SkeletonData {
 		}
 		s.skins << skin
 	}
+	for v in arr(root, 'ik') {
+		m := obj(v) or { continue }
+		s.ik << s.parse_ik(m)
+	}
 	s.active_skin = str(root, 'activeSkinId')
 	if anims := obj(root['animations'] or { json2.null }) {
 		for name, v in anims {
@@ -296,6 +322,42 @@ pub fn parse_atlas(src string) !Atlas {
 		return error('atlas: no "image" or "images"')
 	}
 	return a
+}
+
+// parse_ik reads one "ik" entry; bone references (names or ids) become bone names.
+fn (s &SkeletonData) parse_ik(m map[string]json2.Any) IkConstraint {
+	mut c := IkConstraint{
+		name:   str(m, 'name')
+		target: s.bone_name(str(m, 'target'))
+		mix:    num(m, 'mix', 1)
+	}
+	for b in arr(m, 'bones') {
+		if b is string {
+			c.bones << s.bone_name(b)
+		}
+	}
+	if bp := m['bendPositive'] {
+		if bp is bool && !bp {
+			c.bend = -1
+		}
+	}
+	if ae := m['alignEnd'] {
+		c.align_end = ae is bool && ae
+	}
+	c.end = s.bone_name(str(m, 'end'))
+	if c.end == '' && c.bones.len > 0 {
+		last := c.bones.last()
+		for b in s.bones {
+			if b.parent != '' && s.bone_name(b.parent) == last {
+				c.end = b.name
+				break
+			}
+		}
+	}
+	if c.name == '' {
+		c.name = c.target
+	}
+	return c
 }
 
 fn parse_bone(m map[string]json2.Any) Bone {

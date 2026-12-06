@@ -32,6 +32,30 @@ export class Bone {
 	}
 }
 
+// IkConstraint — a chain of one or two bones turned so the chain's tip (the pivot of `end`) reaches the target
+// bone; see kine2d/data.v.
+export class IkConstraint {
+	static __vname = 'kine2d.IkConstraint'
+	name = ''
+	bones: string[] = []
+	end = ''
+	target = ''
+	mix = 1
+	bend = 1
+	align_end = false
+}
+
+// IkTarget — a runtime target (Kine2D.set_ik_target): node-local pixels, y down.
+export class IkTarget {
+	static __vname = 'kine2d.IkTarget'
+	x = 0
+	y = 0
+	constructor(x = 0, y = 0) {
+		this.x = x
+		this.y = y
+	}
+}
+
 export class Mesh {
 	static __vname = 'kine2d.Mesh'
 	vertices: number[] = []
@@ -194,6 +218,7 @@ export class SkeletonData {
 	active_skin = ''
 	animations = new Map<string, Animation>()
 	names: string[] = []
+	ik: IkConstraint[] = []
 
 	find_skin(key: string): Skin | null {
 		return this.skins.find((s) => s.id === key || s.name === key) ?? null
@@ -266,7 +291,16 @@ export class SkeletonData {
 	}
 
 	build(atlas: Atlas, anim: Animation | null, frame: number, skin_key: string): DrawPiece[] {
+		return this.build_posed(atlas, anim, frame, skin_key, this.posed(anim, frame))
+	}
+
+	posed(anim: Animation | null, frame: number): Map<string, Pose> {
 		const pose = this.sample_pose(anim, frame)
+		this.apply_ik(pose, new Map(), new Map())
+		return pose
+	}
+
+	build_posed(atlas: Atlas, anim: Animation | null, frame: number, skin_key: string, pose: Map<string, Pose>): DrawPiece[] {
 		const skin = this.skin_for(skin_key)
 		const out: DrawPiece[] = []
 		for (const slot of this.slots_at(anim, frame)) {
@@ -285,6 +319,93 @@ export class SkeletonData {
 			}
 		}
 		return out
+	}
+
+	// ---------- IK (kine2d/pose.v) ----------
+
+	apply_ik(pose: Map<string, Pose>, targets: Map<string, IkTarget>, mixes: Map<string, number>) {
+		for (const c of this.ik) {
+			const mix = mixes.get(c.name) ?? c.mix
+			const t = targets.get(c.name)
+			if (t) {
+				const tp = pose.get(c.target)
+				if (tp) {
+					const [ox, oy] = this.origin(tp)
+					this.shift(pose, this.subtree(c.target), t.x - ox, t.y - oy)
+				}
+			}
+			if (mix <= 0 || c.bones.length === 0) continue
+			this.solve_ik(pose, c, mix)
+		}
+	}
+
+	solve_ik(pose: Map<string, Pose>, c: IkConstraint, mix: number) {
+		const tp = pose.get(c.target)
+		const ep = pose.get(c.end)
+		const up = pose.get(c.bones[0])
+		if (!tp || !ep || !up) return
+		const [tx, ty] = this.origin(tp)
+		const [ux, uy] = this.origin(up)
+		const [ex, ey] = this.origin(ep)
+		if (c.bones.length === 1) {
+			const d = wrap_deg(angle(tx - ux, ty - uy) - angle(ex - ux, ey - uy))
+			this.turn(pose, this.subtree(c.bones[0]), ux, uy, d * mix)
+		} else {
+			const lp = pose.get(c.bones[1])
+			if (!lp) return
+			const [lx, ly] = this.origin(lp)
+			const l1 = Math.hypot(lx - ux, ly - uy)
+			const l2 = Math.hypot(ex - lx, ey - ly)
+			if (l1 < 1e-4 || l2 < 1e-4) return
+			const dist = Math.max(Math.abs(l1 - l2) + 1e-3, Math.min(l1 + l2 - 1e-3, Math.hypot(tx - ux, ty - uy)))
+			const cos_a = (l1 * l1 + dist * dist - l2 * l2) / (2 * l1 * dist)
+			const a = (Math.acos(Math.max(-1, Math.min(1, cos_a))) * 180) / Math.PI
+			const want = angle(tx - ux, ty - uy) + c.bend * a
+			const d1 = wrap_deg(want - angle(lx - ux, ly - uy))
+			this.turn(pose, this.subtree(c.bones[0]), ux, uy, d1 * mix)
+			const [jx, jy] = this.origin(pose.get(c.bones[1])!)
+			const [fx, fy] = this.origin(pose.get(c.end)!)
+			const d2 = wrap_deg(angle(tx - jx, ty - jy) - angle(fx - jx, fy - jy))
+			this.turn(pose, this.subtree(c.bones[1]), jx, jy, d2 * mix)
+		}
+		if (c.align_end) {
+			const e = pose.get(c.end)!
+			const t = pose.get(c.target)!
+			const [x, y] = this.origin(e)
+			this.turn(pose, this.subtree(c.end), x, y, wrap_deg(t.rotation - e.rotation) * mix)
+		}
+	}
+
+	subtree(name: string): string[] {
+		const out = [name]
+		for (let i = 0; i < out.length; i++) {
+			for (const b of this.bones) {
+				if (b.parent !== '' && !out.includes(b.name) && this.bone_name(b.parent) === out[i]) out.push(b.name)
+			}
+		}
+		return out
+	}
+
+	turn(pose: Map<string, Pose>, names: string[], px: number, py: number, deg: number) {
+		if (deg === 0) return
+		for (const n of names) {
+			const p = pose.get(n)
+			if (!p) continue
+			const [x, y] = this.origin(p)
+			const [rx, ry] = rotate(x - px, y - py, deg)
+			p.x = ((px + rx) * 100) / this.canvas_width
+			p.y = ((py + ry) * 180) / this.canvas_height
+			p.rotation += deg
+		}
+	}
+
+	shift(pose: Map<string, Pose>, names: string[], dx: number, dy: number) {
+		for (const n of names) {
+			const p = pose.get(n)
+			if (!p) continue
+			p.x += (dx * 100) / this.canvas_width
+			p.y += (dy * 180) / this.canvas_height
+		}
 	}
 
 	origin(p: Pose): [number, number] {
@@ -539,6 +660,16 @@ function easing(t: number, kind: string): number {
 	return t
 }
 
+function angle(x: number, y: number): number {
+	return (Math.atan2(y, x) * 180) / Math.PI
+}
+
+function wrap_deg(d: number): number {
+	let r = (d + 180) % 360
+	if (r < 0) r += 360
+	return r - 180
+}
+
 function rotate(x: number, y: number, deg: number): [number, number] {
 	const r = (deg * Math.PI) / 180
 	const cs = Math.cos(r)
@@ -585,6 +716,24 @@ function num(m: Record<string, J>, key: string, def: number): number {
 function str(m: Record<string, J>, key: string): string {
 	const v = m[key]
 	return typeof v === 'string' ? v : ''
+}
+
+function parse_ik(s: SkeletonData, m: Record<string, J>): IkConstraint {
+	const c = new IkConstraint()
+	c.name = str(m, 'name')
+	c.target = s.bone_name(str(m, 'target'))
+	c.mix = num(m, 'mix', 1)
+	for (const b of arr(m, 'bones')) if (typeof b === 'string') c.bones.push(s.bone_name(b))
+	if (m['bendPositive'] === false) c.bend = -1
+	c.align_end = m['alignEnd'] === true
+	c.end = s.bone_name(str(m, 'end'))
+	if (c.end === '' && c.bones.length > 0) {
+		const last = c.bones[c.bones.length - 1]
+		const child = s.bones.find((b) => b.parent !== '' && s.bone_name(b.parent) === last)
+		if (child) c.end = child.name
+	}
+	if (c.name === '') c.name = c.target
+	return c
 }
 
 function parse_bone(m: Record<string, J>): Bone {
@@ -802,6 +951,10 @@ export function parse_skeleton(src: string): SkeletonData {
 		}
 		s.skins.push(skin)
 	}
+	for (const v of arr(root, 'ik')) {
+		const m = obj(v)
+		if (m) s.ik.push(parse_ik(s, m))
+	}
 	s.active_skin = str(root, 'activeSkinId')
 	const anims = obj(root['animations'])
 	if (anims) {
@@ -885,6 +1038,8 @@ export class Kine2D extends core.Component {
 	held: string[] = []
 	current = ''
 	source = ''
+	ik_targets = new Map<string, IkTarget>()
+	ik_mixes = new Map<string, number>()
 
 	on_load() {
 		this.reload()
@@ -922,6 +1077,34 @@ export class Kine2D extends core.Component {
 	animations(): string[] {
 		return this.skeleton.names
 	}
+	// ---------- IK (kine2d/kine2d.v) ----------
+	pose(): Map<string, Pose> {
+		const pose = this.skeleton.sample_pose(this.current_animation(), this.frame())
+		this.skeleton.apply_ik(pose, this.ik_targets, this.ik_mixes)
+		return pose
+	}
+	bone_point(name: string): core.Vec2 | null {
+		const p = this.pose().get(this.skeleton.bone_name(name))
+		if (!p) return null
+		const [x, y] = this.skeleton.origin(p)
+		return new core.Vec2(x, y)
+	}
+	ik_constraints(): string[] {
+		return this.skeleton.ik.map((c) => c.name)
+	}
+	set_ik_target(name: string, p: core.Vec2) {
+		this.ik_targets.set(name, new IkTarget(p.x, p.y))
+	}
+	set_ik_target_world(name: string, p: core.Vec2) {
+		this.set_ik_target(name, this.node.world_matrix().inverse().apply(p))
+	}
+	clear_ik_target(name: string) {
+		this.ik_targets.delete(name)
+	}
+	set_ik_mix(name: string, mix: number) {
+		if (mix < 0) this.ik_mixes.delete(name)
+		else this.ik_mixes.set(name, mix)
+	}
 	skins(): string[] {
 		return this.skeleton.skins.map((s) => (s.name !== '' ? s.name : s.id))
 	}
@@ -940,7 +1123,7 @@ export class Kine2D extends core.Component {
 	meshes(): render.TexturedMesh[] {
 		if (this.pages.length === 0) return []
 		const out: render.TexturedMesh[] = []
-		for (const p of this.skeleton.build(this.regions, this.current_animation(), this.frame(), this.skin)) {
+		for (const p of this.skeleton.build_posed(this.regions, this.current_animation(), this.frame(), this.skin, this.pose())) {
 			const tex = this.pages[p.page]
 			if (!tex || tex.width <= 0 || tex.height <= 0) continue
 			const uvs = new Array<number>(p.uvs.length)

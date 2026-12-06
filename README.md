@@ -1018,6 +1018,29 @@ From code: `k.play('attack', false)` then poll `k.finished` (true once a non-loo
 `k.animations()`, `k.skins()`, `k.current_animation()`, `k.duration()`, `k.time`. The sample's `PlayOnce`
 (`examples/kine2d/controls.v`) plays a clip once and returns to the one it interrupted.
 
+**IK.** A skeleton may list two-bone (or one-bone) IK constraints in a top-level `"ik"` array; they are solved every
+frame, in order, after the keys. Kine2D bones have no length, so a chain ends at the pivot of `end` (default: the
+first bone under the chain's last bone):
+
+```json
+"ik": [{"name": "leg_r", "bones": ["thigh_r", "shin_r"], "end": "foot_r", "target": "foot_r_ik",
+        "mix": 1, "bendPositive": false, "alignEnd": true}]
+```
+
+`bones` are turned (carrying every bone under them) so `end` reaches the `target` bone, which the animation keys like
+any other bone (plant it on the ground, move it along a step curve). `bendPositive` (default true) puts the middle
+joint clockwise on screen of the root -> target line; `alignEnd` gives the end bone the target's rotation (a foot
+flat on the ground); `mix` blends from the keyed pose (0) to the solved one (1). From code, targets follow the game:
+
+```v
+k.set_ik_target_world('leg_r', ground_point) // or set_ik_target(name, p) in the node's space (pixels, y down)
+k.set_ik_mix('arm', 0.5)                    // < 0 = the export's mix again
+k.clear_ik_target('leg_r')                  // back to the keyed target bone
+hand := k.bone_point('hand_r') or { ... }   // a bone's pivot this frame (IK applied), node space
+```
+
+`k.pose()` returns every bone's pose this frame with IK applied, `k.ik_constraints()` the constraint names.
+
 Supported: region and mesh attachments, weighted meshes (skinning), mesh deform keys, bezier/easing curves on
 position and rotation keys, scale keys, skins, attachment switching (display index keys) and draw order keys.
 Editing the exported files hot reloads them. It draws textured triangles through the renderer's `render.MeshDrawable`
@@ -1033,7 +1056,7 @@ mix/bendPositive keys), region, weighted mesh and linked-mesh attachments, addit
 compress, clipping, sequences, tint black, events, multiply/screen blending. `tests/spine42_test.v` checks real
 packs; poses match the official spine-core 4.2 runtime within 0.01 px.
 
-Limits: IK, transform and physics constraints and event keys are not applied yet for Kine2D exports (bake them into keys before exporting);
+Limits: for Kine2D exports, IK mix/bend keys, IK stretch/softness, transform and physics constraints and event keys are not applied (bake them into keys);
 the binary export (`.skel.bin`) is not read, only the JSON one; the editor cannot click-select a skeleton in the scene view
 (select it in the Hierarchy); `velo assets unused` does not know that the atlas uses its image.
 
