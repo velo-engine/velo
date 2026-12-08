@@ -159,24 +159,38 @@ const light_body = '
 		vec3 n = normalize(N);
 		vec3 v = normalize(P[${fs_camera}].xyz - W);
 		vec3 l = normalize(P[${fs_sun_dir}].xyz);
-		// wrapped diffuse: the shaded side keeps some shape instead of going flat
+		// Toon/cel lighting: wrapped diffuse is quantized into a few clean value bands.
 		float ndl = dot(n, l);
 		float diff = clamp((ndl + 0.35) / 1.35, 0.0, 1.0);
-		vec3 h = normalize(l + v);
-		float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.25 * max(ndl, 0.0);
+		if (diff > 0.72) {
+			diff = 1.0;
+		} else if (diff > 0.42) {
+			diff = 0.72;
+		} else {
+			diff = 0.46;
+		}
 		vec3 amb = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, n.y * 0.5 + 0.5);
-		vec3 light = amb + P[${fs_sun_color}].rgb * diff;
+		vec3 light = amb * 0.72 + P[${fs_sun_color}].rgb * diff;
 		for (int i = 0; i < ${max_point_lights}; i++) {
 			vec4 lp = P[${fs_points} + i * 2];
 			if (lp.w > 0.0) {
 				vec3 d = lp.xyz - W;
 				float dist = length(d);
 				float att = clamp(1.0 - dist / lp.w, 0.0, 1.0);
-				light += P[${fs_points} + i * 2 + 1].rgb * att * att * max(dot(n, d / max(dist, 0.0001)), 0.0);
+				float point_diff = att * att * max(dot(n, d / max(dist, 0.0001)), 0.0);
+				if (point_diff > 0.45) {
+					point_diff = 0.72;
+				} else if (point_diff > 0.12) {
+					point_diff = 0.46;
+				} else {
+					point_diff = 0.0;
+				}
+				light += P[${fs_points} + i * 2 + 1].rgb * point_diff;
 			}
 		}
-		float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * P[${fs_emissive}].w;
-		col = base.rgb * light + P[${fs_sun_color}].rgb * spec + P[${fs_emissive}].rgb + vec3(rim);
+		float facing = 1.0 - max(dot(n, v), 0.0);
+		float rim = smoothstep(0.48, 0.78, facing) * P[${fs_emissive}].w;
+		col = base.rgb * light + P[${fs_emissive}].rgb + vec3(rim);
 		float dist = length(P[${fs_camera}].xyz - W);
 		float fog = 1.0 - exp(-P[${fs_camera}].w * dist);
 		col = mix(col, P[${fs_fog}].rgb, clamp(fog, 0.0, 1.0));
