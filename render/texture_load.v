@@ -2,16 +2,25 @@ module render
 
 import os
 import gg
-import stbi
 import velo.assets
 import velo.webp
 
+#flag -I @VEXEROOT/thirdparty/stb_image
+#include "@VMODROOT/render/image_decode_impl.c"
+
+fn C.velo_image_decode(data &u8, len int, w &int, h &int) &u8
+fn C.velo_image_error() &char
+fn C.velo_image_alloc(size usize) voidptr
+fn C.velo_image_free(p voidptr)
+
 // DecodedImage — RGBA pixels decoded off the main thread (see decode_image), waiting to be uploaded by adopt_image.
+// The pixels are in C-library memory, outside the garbage collector (see image_decode_impl.c): free them with
+// free_decoded once the GPU has them.
 pub struct DecodedImage {
 pub:
 	width  int
 	height int
-	data   voidptr // stbi buffer, 4 bytes per pixel; adopt_image frees it
+	data   voidptr // 4 bytes per pixel; adopt_image frees it
 }
 
 // decode_image reads and decodes an image file to RGBA. It touches no GPU state, so any thread may call it.
@@ -26,26 +35,36 @@ pub fn decode_image(path string) !DecodedImage {
 			return error('image file "${path}" not found')
 		}
 	}
+	return decode_image_bytes(bytes, path)
+}
+
+// decode_image_bytes decodes an image already in memory (`name` is for the error message).
+pub fn decode_image_bytes(bytes []u8, name string) !DecodedImage {
 	if webp.is_webp(bytes) {
-		// stb_image has no WebP: decode with velo.webp (lossless VP8L) into a C buffer that free_decoded can free
+		// stb_image has no WebP: decode with velo.webp (lossless VP8L), then copy into C memory like the rest
 		img := webp.decode(bytes)!
-		buf := unsafe { malloc(isize(img.rgba.len)) } // freed by stbi (V free), see free_decoded
+		buf := C.velo_image_alloc(usize(img.rgba.len))
 		if buf == unsafe { nil } {
-			return error('out of memory decoding "${path}"')
+			return error('out of memory decoding "${name}"')
 		}
 		unsafe { vmemcpy(buf, img.rgba.data, img.rgba.len) }
 		return DecodedImage{img.width, img.height, buf}
 	}
-	img := stbi.load_from_memory(bytes.data, bytes.len)!
-	return DecodedImage{img.width, img.height, img.data}
+	if bytes.len == 0 {
+		return error('image file "${name}" is empty')
+	}
+	mut w, mut h := 0, 0
+	data := C.velo_image_decode(bytes.data, bytes.len, &w, &h)
+	if data == unsafe { nil } {
+		return error('cannot decode "${name}": ${unsafe { cstring_to_vstring(C.velo_image_error()) }}')
+	}
+	return DecodedImage{w, h, data}
 }
 
-// free_decoded releases pixels that will not be uploaded after all.
+// free_decoded releases the pixels (after the upload, or when they will not be uploaded after all).
 pub fn free_decoded(img DecodedImage) {
 	if img.data != unsafe { nil } {
-		stbi.Image{
-			data: img.data
-		}.free()
+		C.velo_image_free(img.data)
 	}
 }
 

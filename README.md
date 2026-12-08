@@ -1018,6 +1018,29 @@ From code: `k.play('attack', false)` then poll `k.finished` (true once a non-loo
 `k.animations()`, `k.skins()`, `k.current_animation()`, `k.duration()`, `k.time`. The sample's `PlayOnce`
 (`examples/kine2d/controls.v`) plays a clip once and returns to the one it interrupted.
 
+**IK.** A skeleton may list two-bone (or one-bone) IK constraints in a top-level `"ik"` array; they are solved every
+frame, in order, after the keys. Kine2D bones have no length, so a chain ends at the pivot of `end` (default: the
+first bone under the chain's last bone):
+
+```json
+"ik": [{"name": "leg_r", "bones": ["thigh_r", "shin_r"], "end": "foot_r", "target": "foot_r_ik",
+        "mix": 1, "bendPositive": false, "alignEnd": true}]
+```
+
+`bones` are turned (carrying every bone under them) so `end` reaches the `target` bone, which the animation keys like
+any other bone (plant it on the ground, move it along a step curve). `bendPositive` (default true) puts the middle
+joint clockwise on screen of the root -> target line; `alignEnd` gives the end bone the target's rotation (a foot
+flat on the ground); `mix` blends from the keyed pose (0) to the solved one (1). From code, targets follow the game:
+
+```v
+k.set_ik_target_world('leg_r', ground_point) // or set_ik_target(name, p) in the node's space (pixels, y down)
+k.set_ik_mix('arm', 0.5)                    // < 0 = the export's mix again
+k.clear_ik_target('leg_r')                  // back to the keyed target bone
+hand := k.bone_point('hand_r') or { ... }   // a bone's pivot this frame (IK applied), node space
+```
+
+`k.pose()` returns every bone's pose this frame with IK applied, `k.ik_constraints()` the constraint names.
+
 Supported: region and mesh attachments, weighted meshes (skinning), mesh deform keys, bezier/easing curves on
 position and rotation keys, scale keys, skins, attachment switching (display index keys) and draw order keys.
 Editing the exported files hot reloads them. It draws textured triangles through the renderer's `render.MeshDrawable`
@@ -1033,7 +1056,7 @@ mix/bendPositive keys), region, weighted mesh and linked-mesh attachments, addit
 compress, clipping, sequences, tint black, events, multiply/screen blending. `tests/spine42_test.v` checks real
 packs; poses match the official spine-core 4.2 runtime within 0.01 px.
 
-Limits: IK, transform and physics constraints and event keys are not applied yet for Kine2D exports (bake them into keys before exporting);
+Limits: for Kine2D exports, IK mix/bend keys, IK stretch/softness, transform and physics constraints and event keys are not applied (bake them into keys);
 the binary export (`.skel.bin`) is not read, only the JSON one; the editor cannot click-select a skeleton in the scene view
 (select it in the Hierarchy); `velo assets unused` does not know that the atlas uses its image.
 
@@ -1199,6 +1222,38 @@ Why: on Android (BlueStacks, arm64) `examples/bench` with 20000 sprites on 16 al
 frame, against 19.6 ms on one texture; with the atlas both take 18.4 ms. On desktop and the iOS Simulator the
 difference was only about 5%, so this matters most on phones.
 
+## PNG optimization
+
+`velo build` (every target) ships an optimized copy of each PNG, the texture atlas pages included; the files in
+`assets/` are never changed. The optimizer is built into velo (no pngquant/oxipng needed) and decodes each image the
+way the engine does, then writes the smallest PNG that holds it:
+
+- **lossless**: the smallest color type that holds the pixels exactly (palette of 1/2/4/8 bits, gray, gray+alpha,
+  RGB or RGBA), the best row filters, the strongest deflate of miniz; metadata chunks are dropped.
+- **lossy**, only for images with more than 256 colors: a 256-color palette, kept only when the whole image *and*
+  every 16x16 tile of it stay above a quality bar (PSNR over the visible pixels, default 40 dB), so flat sprites, UI
+  and pixel art shrink while gradients and photos that would band stay lossless.
+
+Every result is decoded again and checked before it is used, and a file is only replaced when it gets smaller. Copies
+are cached in `build/.cache/png/` by content, so a build only optimizes the images that changed. `velo run` ships the
+originals (faster iteration) unless given `--optimize`; `velo build --no-optimize` ships them too. Settings:
+
+```toml
+[build]
+optimize_png = true     # false: ship the PNGs as they are
+png_lossy = true        # false: lossless only (pixels stay exactly the same)
+png_min_psnr = 40.0     # quality bar of the palette, in dB; higher keeps more detail (45 and up: invisible)
+```
+
+To shrink the source files themselves (e.g. before committing art), `velo optimize` rewrites PNGs in place, with the
+same settings:
+
+```bash
+velo optimize -n                    # dry run on the assets/ of the project here: what each file would become
+velo optimize                       # rewrite them
+velo optimize assets/ui --lossless  # files or folders; --min-psnr 45 for a stricter bar
+```
+
 ## Shipping a desktop game
 
 ```bash
@@ -1244,7 +1299,8 @@ and `input.mouse` work), and hot reload is off. The window is the whole screen, 
 
 - **Android** is built with [vab](https://github.com/vlang/vab) (`v install vab && v -prod ~/.vmodules/vab`),
   plus the Android SDK, NDK and a JDK. Android Studio installs all three; velo uses its bundled JDK when `JAVA_HOME` is unset.
-  The APK contains `assets/` and a file list (`velo_assets.txt`); on first launch after an install they are copied
+  The APK contains `assets/` (with optimized PNGs: staged in `build/android/stage/`) and a file list
+  (`velo_assets.txt`); on first launch after an install they are copied
   to the app's internal storage, because the asset database works on real files.
   Debug builds are signed with a debug key; set `android.keystore` in `velo.toml` for release signing.
 - **iOS** needs macOS with Xcode. velo compiles the C that V generates with the Xcode toolchain (V's own iOS

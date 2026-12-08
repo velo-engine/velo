@@ -4,6 +4,7 @@ import gg
 import velo.core
 import velo.assets
 import math
+import time
 
 struct GpuImage {
 	img     gg.Image
@@ -36,6 +37,10 @@ mut:
 	quad_scratch &QuadScratch = &QuadScratch{} // draw_sprite_batch's quads, reused every frame
 	cell_scratch &CellScratch = &CellScratch{} // draw_tilemap's visible cells, reused every frame
 	sgl_warned   bool
+	text_copies  TextCopies // draw_text_fx's copies of a line, reused every frame (see text_batch.c.v)
+	// asset ID -> time.ticks() when it was unloaded: its GPU side is freed a little later (see release_unused)
+	unloaded_at        map[string]i64
+	last_release_check i64
 pub mut:
 	debug bool // F1: draw node bounds + center
 	// Draw plain sprites from the prebuilt atlas pages when the game ships them (see atlas.v). Off: every texture is
@@ -64,6 +69,7 @@ pub fn new_renderer(ctx &gg.Context, db &assets.AssetDatabase) &Renderer {
 
 // draw_scene draws the scene; `window` maps screen units to window points (see core.ScreenFit.to_window).
 pub fn (mut r Renderer) draw_scene(scene &core.Scene, window core.Affine2) {
+	r.release_unused()
 	r.light_scene = unsafe { nil }
 	if _ := scene.lighting() {
 		r.light_scene = scene
@@ -265,13 +271,62 @@ fn (mut r Renderer) set_scissor(c Rect) {
 	r.ctx.scissor_rect(int(c.x), int(c.y), int(c.w), int(c.h))
 }
 
-// on_asset_event: the renderer deletes the GPU image when a texture is unloaded or removed from disk.
+// on_asset_event: the renderer deletes the GPU image of a texture removed from disk at once, and of one
+// unloaded a few seconds later, unless it is loaded again by then (see release_unused).
 pub fn (mut r Renderer) on_asset_event(ev assets.AssetEvent) {
-	if ev.kind in [.unloaded, .removed] {
-		r.release_gpu(ev.id)
-		r.atlas_forget(ev.id)
-		r.release_shader(ev.id)
+	match ev.kind {
+		.unloaded {
+			// kept a while: see release_unused
+			r.unloaded_at[ev.id] = time.ticks()
+		}
+		.removed {
+			r.unloaded_at.delete(ev.id)
+			r.forget_asset(ev.id)
+		}
+		else {}
 	}
+}
+
+// How long the GPU copy of an unloaded asset (and its atlas page) is kept in case it is used again.
+const unload_grace_ms = i64(5000)
+
+// release_unused frees the GPU side of assets unloaded more than unload_grace_ms ago and not loaded again since.
+//
+// The asset database unloads a texture as soon as no sprite uses it. Freed at once, a short effect (an impact
+// that lives a third of a second, a damage number) had its image decoded and uploaded again on every use, and
+// when it was the last user of an atlas page, the whole page (16 MB of pixels for 2048x2048) was decoded again:
+// a hitch in the middle of the action. Kept a few seconds, the next use finds it on the GPU.
+fn (mut r Renderer) release_unused() {
+	if r.unloaded_at.len == 0 {
+		return
+	}
+	now := time.ticks()
+	if now - r.last_release_check < 500 {
+		return
+	}
+	r.last_release_check = now
+	mut done := []string{}
+	for id, at in r.unloaded_at {
+		if e := r.db.entry(id) {
+			if e.is_loaded() {
+				done << id // used again: keep it
+				continue
+			}
+		}
+		if now - at >= unload_grace_ms {
+			r.forget_asset(id)
+			done << id
+		}
+	}
+	for id in done {
+		r.unloaded_at.delete(id)
+	}
+}
+
+fn (mut r Renderer) forget_asset(id string) {
+	r.release_gpu(id)
+	r.atlas_forget(id)
+	r.release_shader(id)
 }
 
 fn (mut r Renderer) release_gpu(id string) {
@@ -642,7 +697,10 @@ fn (r &Renderer) draw_text_f(x f32, y f32, text string, cfg gg.TextCfg) {
 }
 
 // draw_text_fx draws one line with the label's outline and shadow under it (`k` = node scale, for offsets).
+// Every copy (shadow, outline ring, text) goes into r.text_copies and they are drawn together in one batch.
 fn (mut r Renderer) draw_text_fx(l &Label, p core.Vec2, text string, cfg gg.TextCfg, k f32) {
+	mut t := &r.text_copies
+	t.n = 0
 	if l.shadow_color.a > 0 && l.color.a > 0 {
 		// Soft shadow: a core copy plus four slightly spread, fainter ones, so the edge feathers instead of
 		// looking like a hard duplicate. Follows the label's own alpha so fades take the shadow along.
@@ -658,56 +716,30 @@ fn (mut r Renderer) draw_text_fx(l &Label, p core.Vec2, text string, cfg gg.Text
 				dy = shadow_dirs[i - 1].y * spread
 				a = sa * 0.22
 			}
-			r.draw_text_f(p.x + o.x + dx, p.y + o.y + dy, text, gg.TextCfg{
-				...cfg
-				color: gg.Color{l.shadow_color.r, l.shadow_color.g, l.shadow_color.b, u8(a + 0.5)}
-			})
+			sc := gg.Color{l.shadow_color.r, l.shadow_color.g, l.shadow_color.b, u8(a + 0.5)}
+			t.add(o.x + dx, o.y + dy, sc)
 		}
-		r.draw_calls += 5
 	}
 	if l.outline_color.a > 0 && l.outline_width > 0 && l.color.a > 0 {
 		oa := u8(f32(l.outline_color.a) * f32(l.color.a) / 255.0 + 0.5)
 		if oa > 0 {
 			w := l.outline_width * k
-			oc := gg.TextCfg{
-				...cfg
-				color: gg.Color{l.outline_color.r, l.outline_color.g, l.outline_color.b, oa}
-			}
+			oc := gg.Color{l.outline_color.r, l.outline_color.g, l.outline_color.b, oa}
 			scale := if r.ctx.ft.scale <= 0 { f32(1) } else { r.ctx.ft.scale }
-			dev_w := w * scale
-			// Number of concentric rings: ensure radial spacing between adjacent rings
-			// (and the innermost ring to center) is at most ~1.0 device pixel.
-			// This completely eliminates hollow gaps between the outline and the text.
-			mut rings := int(math.ceil(f64(dev_w / 1.0)))
-			if rings < 1 {
-				rings = 1
-			} else if rings > 8 {
-				rings = 8
-			}
-			mut drawn := 0
-			for ring in 1 .. rings + 1 {
-				rad := w * f32(ring) / f32(rings)
-				rad_dev := rad * scale
-				// Angular sample count: step along circumference by ~1.25 device pixels
-				// so adjacent samples overlap solidly without gaps or scallop teeth.
-				mut n := int(math.ceil(f64(2.0 * math.pi * rad_dev / 1.25)))
-				if n < 8 {
-					n = 8
-				} else if n > 32 {
-					n = 32
-				}
+			plan := outline_plan(w * scale, f32(cfg.size) * scale)
+			for ring in 1 .. plan.rings + 1 {
+				n := plan.samples[ring - 1]
+				rad := w * f32(ring) / f32(plan.rings)
 				ang_offset := f32(ring) * 0.35
 				for i in 0 .. n {
 					ang := f32(2 * math.pi) * f32(i) / f32(n) + ang_offset
-					r.draw_text_f(p.x + math.cosf(ang) * rad, p.y + math.sinf(ang) * rad, text, oc)
-					drawn++
+					t.add(math.cosf(ang) * rad, math.sinf(ang) * rad, oc)
 				}
 			}
-			r.draw_calls += drawn
 		}
 	}
-	r.draw_text_f(p.x, p.y, text, cfg)
-	r.draw_calls++
+	t.add(0, 0, cfg.color)
+	r.draw_text_copies(p, text, cfg, t)
 }
 
 // draw_text_input draws the field's text (or placeholder) and caret, clipped to its box and scrolled so the
@@ -758,7 +790,59 @@ fn (mut r Renderer) draw_text_input(t &TextInput, m core.Affine2) {
 	r.set_scissor(old)
 }
 
-const shadow_dirs = [core.vec2(-1, 0), core.vec2(1, 0), core.vec2(0, -1), core.vec2(0, 1)]
+// outline_plan: how many offset copies of the text each ring of an outline draws (one entry per ring, innermost
+// first), for an outline `w_dev` device pixels wide around text `font_dev` device pixels tall.
+//
+// The outline is the text drawn again at points on circles around it, so the copies must sit close enough that
+// they overlap into a solid band. They are glyphs, not 1 px dots: neighbouring copies only need to be closer than
+// a glyph stroke (about 12 % of the font size even in a light weight). Spacing them 1 device pixel apart, as
+// this did before, drew a thick outline up to 256 times per label every frame, which alone took 30+ ms per
+// frame on a low-end phone. Rings and samples stay capped so the cost is bounded whatever the width.
+// A fixed-size result: this runs for every outlined label every frame, so it must not allocate.
+pub struct OutlinePlan {
+pub mut:
+	rings   int
+	samples [max_outline_rings]int
+}
+
+pub fn outline_plan(w_dev f32, font_dev f32) OutlinePlan {
+	mut plan := OutlinePlan{}
+	if w_dev <= 0 {
+		return plan
+	}
+	// half a stroke between copies keeps the band solid and the outer edge smooth (its scallops stay well under
+	// a pixel deep); never under 1 px, the old (exact) spacing, for tiny text
+	stroke := font_dev * 0.12
+	spacing := if stroke * 0.5 > 1 { stroke * 0.5 } else { f32(1) }
+	mut rings := int(math.ceil(f64(w_dev / spacing)))
+	rings = if rings < 1 {
+		1
+	} else if rings > max_outline_rings {
+		max_outline_rings
+	} else {
+		rings
+	}
+	plan.rings = rings
+	for ring in 1 .. rings + 1 {
+		rad := w_dev * f32(ring) / f32(rings)
+		mut n := int(math.ceil(f64(2.0 * math.pi * rad / spacing)))
+		n = if n < 8 {
+			8
+		} else if n > max_outline_samples {
+			max_outline_samples
+		} else {
+			n
+		}
+		plan.samples[ring - 1] = n
+	}
+	return plan
+}
+
+const max_outline_rings = 3
+const max_outline_samples = 16
+
+const shadow_dirs = [core.vec2(-1, 0), core.vec2(1, 0), core.vec2(0, -1),
+	core.vec2(0, 1)]
 
 // image_for uploads the texture to the GPU on first use, and re-uploads it when the file changes (hot reload).
 fn (mut r Renderer) image_for(t &assets.Texture) ?gg.Image {
@@ -768,27 +852,13 @@ fn (mut r Renderer) image_for(t &assets.Texture) ?gg.Image {
 		}
 		r.release_gpu(t.id)
 	}
-	if t.path.to_lower().ends_with('.webp') {
-		// gg/stb_image cannot read WebP: decode it ourselves and upload the pixels
-		decoded := decode_image(t.path) or {
-			eprintln('[render] cannot create image ${t.path}: ${err}')
-			return none
-		}
-		r.adopt_image(t, decoded)
-		g := r.gpu[t.id] or { return none }
-		return g.img
-	}
-	filter := if t.filter == 'nearest' { gg.TextureFilter.nearest } else { gg.TextureFilter.linear }
-	img := r.ctx.create_image(t.path, texture_filter: filter) or {
+	// decoded by velo (not gg.create_image, which keeps the pixels in its cache, in the GC heap, for good) and
+	// freed as soon as the GPU has them
+	decoded := decode_image(t.path) or {
 		eprintln('[render] cannot create image ${t.path}: ${err}')
 		return none
 	}
-	// gg (0.5.x) stores the image in its cache BEFORE uploading to the GPU when called mid-frame,
-	// so write the uploaded version back into the cache so draw_image_with_config can use it.
-	mut cached := r.ctx.get_cached_image_by_idx(img.id)
-	unsafe {
-		*cached = img
-	}
-	r.gpu[t.id] = GpuImage{img, t.version}
-	return img
+	r.adopt_image(t, decoded)
+	g := r.gpu[t.id] or { return none }
+	return g.img
 }

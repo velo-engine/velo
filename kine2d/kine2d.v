@@ -88,6 +88,9 @@ pub mut:
 	ctrl_failed bool              @[hide]
 	// Called for each `event=` the controller's clips pass (instead of polling params().take_events()).
 	on_event fn (name string) = unsafe { nil } @[hide]
+	// Runtime IK (set_ik_target / set_ik_mix): constraint name -> target in the node's space / mix.
+	ik_targets map[string]IkTarget @[hide]
+	ik_mixes   map[string]f32      @[hide]
 	is_spine    bool              @[hide] // `data` is a Spine 4.2 JSON export
 	spine       SpineData         @[hide]
 	spine_atlas SpAtlas           @[hide]
@@ -207,6 +210,56 @@ fn (mut k Kine2D) restart() {
 	k.finished = false
 }
 
+// ---------- IK ----------
+
+// pose: every bone's pose this frame (keys, then the IK constraints with the runtime targets and mixes), keyed
+// by bone name; positions in canvas units (see bone_point for node-space pixels). Empty for Spine data.
+pub fn (k &Kine2D) pose() map[string]Pose {
+	if k.is_spine {
+		return map[string]Pose{}
+	}
+	mut pose := k.skeleton.sample_pose(k.current_animation(), k.frame())
+	k.skeleton.apply_ik(mut pose, k.ik_targets, k.ik_mixes)
+	return pose
+}
+
+// bone_point: where bone `name`'s pivot is this frame, in the node's local space (pixels, like the meshes).
+pub fn (k &Kine2D) bone_point(name string) ?core.Vec2 {
+	p := k.pose()[k.skeleton.bone_name(name)] or { return none }
+	x, y := k.skeleton.origin(p)
+	return core.Vec2{x, y}
+}
+
+// ik_constraints lists the constraint names of the export, in solving order.
+pub fn (k &Kine2D) ik_constraints() []string {
+	return k.skeleton.ik.map(it.name)
+}
+
+// set_ik_target moves constraint `name`'s target to `p` (node-local pixels, y down) until clear_ik_target:
+// e.g. a foot placed on the ground under it, a hand reaching for the pointer.
+pub fn (mut k Kine2D) set_ik_target(name string, p core.Vec2) {
+	k.ik_targets[name] = IkTarget{p.x, p.y}
+}
+
+// set_ik_target_world: set_ik_target with a point in world space.
+pub fn (mut k Kine2D) set_ik_target_world(name string, p core.Vec2) {
+	k.set_ik_target(name, k.node.world_matrix().inverse().apply(p))
+}
+
+// clear_ik_target gives constraint `name` back its keyed target bone.
+pub fn (mut k Kine2D) clear_ik_target(name string) {
+	k.ik_targets.delete(name)
+}
+
+// set_ik_mix blends constraint `name` between the keyed pose (0) and the solved one (1); < 0 = the export's mix.
+pub fn (mut k Kine2D) set_ik_mix(name string, mix f32) {
+	if mix < 0 {
+		k.ik_mixes.delete(name)
+	} else {
+		k.ik_mixes[name] = mix
+	}
+}
+
 // animations lists the export's animation names in file order.
 pub fn (k &Kine2D) animations() []string {
 	return if k.is_spine { k.spine.names } else { k.skeleton.names }
@@ -282,7 +335,7 @@ pub fn (k &Kine2D) meshes() []render.TexturedMesh {
 		return out
 	}
 	mut out := []render.TexturedMesh{}
-	for p in k.skeleton.build(k.regions, k.current_animation(), k.frame(), k.skin) {
+	for p in k.skeleton.build_posed(k.regions, k.current_animation(), k.frame(), k.skin, k.pose()) {
 		tex := k.pages[p.page] or { continue }
 		if tex.width <= 0 || tex.height <= 0 {
 			continue

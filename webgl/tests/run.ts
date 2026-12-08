@@ -374,6 +374,44 @@ async function runtime_tests() {
 	}
 }
 
+// Kine2D IK (the port of kine2d/pose.v apply_ik; tests/kine2d_test.v has the same leg).
+async function kine2d_ik_tests() {
+	const core = await import('../runtime/core.ts')
+	const kine2d = await import('../runtime/kine2d.ts')
+	const close = (a: number, b: number) => Math.abs(a - b) < 0.01
+	const src = `{"canvasSize": {"width": 100, "height": 180},
+	  "bones": [{"name": "root", "x": 0, "y": 0}, {"name": "thigh", "id": "b-thigh", "parent": "root", "x": 0, "y": 0},
+	    {"name": "shin", "parent": "b-thigh", "x": 0, "y": 50}, {"name": "foot", "parent": "shin", "x": 0, "y": 100},
+	    {"name": "toe", "parent": "foot", "x": 10, "y": 100}, {"name": "goal", "parent": "root", "x": 60, "y": 30, "rotation": 30}],
+	  "ik": [{"name": "leg", "bones": ["b-thigh", "shin"], "target": "goal", "alignEnd": true}],
+	  "animations": {"stand": {"length": 10, "fps": 10, "keyframes": {}}}}`
+	const s = kine2d.parse_skeleton(src)
+	check('kine2d ik: parse', s.ik.length === 1 && s.ik[0].bones.join() === 'thigh,shin' && s.ik[0].end === 'foot')
+	const pose = s.posed(s.animations.get('stand')!, 0)
+	const [fx, fy] = s.origin(pose.get('foot')!)
+	const [kx, ky] = s.origin(pose.get('shin')!)
+	check('kine2d ik: reaches the target', close(fx, 60) && close(fy, 30), `${fx} ${fy}`)
+	check('kine2d ik: keeps lengths, bends clockwise', close(Math.hypot(kx, ky), 50) && 60 * ky - 30 * kx > 0)
+	check('kine2d ik: alignEnd', close(pose.get('foot')!.rotation, 30))
+	const node = core.Node.new('Leg')
+	node.position = new core.Vec2(100, 0)
+	node.scale = new core.Vec2(2, 2)
+	const k = new kine2d.Kine2D()
+	node.with(k)
+	k.skeleton = s
+	k.animation = 'stand'
+	k.set_ik_target_world('leg', new core.Vec2(100, 140))
+	const w = k.bone_point('foot')!
+	check('kine2d ik: world target', close(w.x, 0) && close(w.y, 70), `${w.x} ${w.y}`)
+	k.set_ik_mix('leg', 0)
+	const z = k.bone_point('foot')!
+	check('kine2d ik: mix 0 = keyed pose', close(z.x, 0) && close(z.y, 100))
+	k.set_ik_mix('leg', -1)
+	k.clear_ik_target('leg')
+	const c = k.bone_point('foot')!
+	check('kine2d ik: cleared', close(c.x, 60) && close(c.y, 30))
+}
+
 // ---------- 3. runtime source rules ----------
 
 // A class field declared `x: number` without a value starts as undefined (useDefineForClassFields: esbuild emits
@@ -444,6 +482,7 @@ const only = process.argv[2]
 if (!only || only === 'runtime') {
 	source_rules_test()
 	await runtime_tests()
+	await kine2d_ik_tests()
 	await model3d_tests()
 }
 if ((!only || only === 'lang') && existsSync(join(webgl, 'node_modules', '.bin', 'esbuild'))) language_test()

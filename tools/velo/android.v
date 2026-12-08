@@ -104,7 +104,8 @@ fn ensure_vactivity(vab_exe string) {
 	vab_dir := os.dir(vab_exe)
 	candidates := [
 		os.join_path(vab_dir, 'platforms', 'android', 'src', 'io', 'v', 'android', 'VActivity.java'),
-		os.join_path(os.vmodules_dir(), 'vab', 'platforms', 'android', 'src', 'io', 'v', 'android', 'VActivity.java'),
+		os.join_path(os.vmodules_dir(), 'vab', 'platforms', 'android', 'src', 'io', 'v', 'android',
+			'VActivity.java'),
 	]
 	for path in candidates {
 		if os.is_file(path) {
@@ -168,23 +169,83 @@ fn load_android_env(p Project) {
 	}
 }
 
+// v_mod_dependencies lists the module names in the `dependencies: [...]` field of the project's v.mod.
+fn v_mod_dependencies(p Project) []string {
+	text := os.read_file(os.join_path(p.dir, 'v.mod')) or { return [] }
+	start := text.index('dependencies') or { return [] }
+	open := text.index_after('[', start) or { return [] }
+	close := text.index_after(']', open) or { return [] }
+	mut deps := []string{}
+	for part in text[open + 1..close].split(',') {
+		name := part.trim_space().trim('\'"').trim_space()
+		if name != '' {
+			deps << name
+		}
+	}
+	return deps
+}
+
+// install_module_android_glue runs `tools/install.py android --project <game>` of every v.mod dependency
+// that ships one, before each Android build. These scripts copy the module's Java bridge and manifest
+// entries into android/deps, which other modules' dependency scripts (AdMob's fetch_deps.py) wipe and
+// rebuild: without this, a missing bridge builds fine and only fails silently at run time.
+// The scripts are idempotent; a failing one stops the build with its own message.
+fn install_module_android_glue(p Project) {
+	deps := v_mod_dependencies(p)
+	if deps.len == 0 {
+		return
+	}
+	python := os.find_abs_path_of_executable('python3') or { '' }
+	for name in deps {
+		script := os.join_path(os.vmodules_dir(), name, 'tools', 'install.py')
+		if !os.is_file(script) {
+			continue
+		}
+		if python == '' {
+			fail('python3 not found: it is needed to run ${script}')
+		}
+		step('installing the Android glue of module ${name}')
+		code := run(python, [script, 'android', '--project', p.dir])
+		if code != 0 {
+			fail('${script} failed (exit code ${code}); fix the problem above, then build again')
+		}
+	}
+}
+
 fn build_android(home string, p Project, o MobileOptions) {
 	vab := find_vab()
 	ensure_vactivity(vab)
 	load_android_env(p)
 	ensure_java_home()
-	gen := prepare_mobile_build(home, p)
+	mut opt := new_asset_optimizer(p, o.optimize)
+	gen := prepare_mobile_build(home, p, mut opt)
+	install_module_android_glue(p)
 
 	build_dir := p.build_dir('android')
 	extra := os.join_path(build_dir, 'apk_assets')
 	os.rmdir_all(extra) or {}
 	os.mkdir_all(extra) or { fail(err.msg()) }
+	// vab packages the assets/ folder of its working directory. With optimized PNGs that is a staged copy of the
+	// packaged assets (build/android/stage/assets/), otherwise the project's own folder.
+	mut workdir := p.dir
+	stage := os.join_path(build_dir, 'stage')
+	os.rmdir_all(stage) or {}
+	if opt.enabled {
+		workdir = stage
+	}
 	mut manifest := []string{}
 	for rel in packaged_assets(p) {
+		src := opt.shipped(os.join_path(p.assets_dir(), rel))
+		if opt.enabled {
+			dst := os.join_path(stage, 'assets', rel)
+			os.mkdir_all(os.dir(dst)) or { fail(err.msg()) }
+			os.cp(src, dst) or { fail('copy ${rel}: ${err}') }
+		}
 		// the hash makes the manifest (and so the app's re-extraction check) change whenever any file does
-		data := os.read_bytes(os.join_path(p.assets_dir(), rel)) or { fail(err.msg()) }
+		data := os.read_bytes(src) or { fail(err.msg()) }
 		manifest << '${data.len} ${fnv1a.sum64(data).hex()} ${rel}'
 	}
+	opt.report()
 	// the texture atlases are not in the project's assets/: they go into the APK from the extra folder
 	copy_gen_files(gen, extra)
 	for g in gen {
@@ -244,8 +305,8 @@ fn build_android(home string, p Project, o MobileOptions) {
 	}
 	args << p.dir
 	step('building ${p.name} for Android (${if o.release { 'release' } else { 'debug' }})')
-	// vab also packages an assets/ folder found in the working directory: make that the project's own.
-	os.chdir(p.dir) or { fail(err.msg()) }
+	// vab also packages an assets/ folder found in the working directory (see workdir above).
+	os.chdir(workdir) or { fail(err.msg()) }
 	if run(vab, args) != 0 {
 		fail('Android build failed — `velo doctor` checks the SDK/NDK/Java setup')
 	}

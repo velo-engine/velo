@@ -12,6 +12,8 @@ Usage:
   velo assets [dir] <command>            asset tool (list, deps, users, unused, check)
   velo atlas [dir]                       make a folder of assets/ a texture atlas (writes its atlas.toml; dir
                                          defaults to .), packed by every build; shows what it packs
+  velo optimize [paths] [options]        shrink PNG files in place (default: the assets/ of the project here);
+                                         --lossless, --min-psnr <dB> (default 40), --dry-run / -n
   velo deps                              download sources for mobile builds (Box2D)
   velo doctor                            check the toolchains for every target
   velo home                              print the engine directory
@@ -32,6 +34,9 @@ Options:
   --zip              desktop: also write <name>-<version>-<os>.zip, ready to upload
   --device <id>      android/ios: device to deploy to (run only; default: first found)
   --aab              android: build an Android App Bundle for Google Play instead of an APK
+  --no-optimize      do not optimize the shipped PNGs (`build` ships optimized copies; assets/ is never changed;
+                     settings: [build] optimize_png, png_lossy, png_min_psnr in velo.toml)
+  --optimize         optimize the shipped PNGs in `run` too (mobile/web targets)
   --map              webgl: also write a source map (game.<hash>.js.map); otherwise game.<hash>.js is minified without one
   -v, --verbose      print the commands being run
   Desktop: any other arguments are passed to the game (run) or to `v` (build).
@@ -108,6 +113,9 @@ fn main() {
 		'atlas' {
 			exit(atlas_cmd(home, args[1..]))
 		}
+		'optimize' {
+			exit(optimize_cmd(args[1..]))
+		}
 		'deps' {
 			ensure_box2d(home)
 			println('Box2D sources are in ${box2d_dir(home)}')
@@ -153,17 +161,19 @@ fn split_dir(args []string) (string, []string) {
 
 struct MobileOptions {
 mut:
-	run     bool
-	release bool
-	aab     bool
-	map     bool
-	output  string
-	device  string
+	run      bool
+	release  bool
+	aab      bool
+	map      bool
+	optimize bool // optimized PNGs: on for `build`, off for `run` unless --optimize
+	output   string
+	device   string
 }
 
 fn parse_mobile_options(cmd string, args []string) MobileOptions {
 	mut o := MobileOptions{
-		run: cmd == 'run'
+		run:      cmd == 'run'
+		optimize: cmd == 'build'
 	}
 	mut i := 0
 	for i < args.len {
@@ -176,6 +186,12 @@ fn parse_mobile_options(cmd string, args []string) MobileOptions {
 			}
 			'--map' {
 				o.map = true
+			}
+			'--optimize' {
+				o.optimize = true
+			}
+			'--no-optimize' {
+				o.optimize = false
 			}
 			'-o', '--device' {
 				if i + 1 >= args.len {

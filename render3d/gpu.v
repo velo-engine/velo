@@ -2,8 +2,8 @@ module render3d
 
 import math
 import sokol.gfx
-import stbi
 import velo.core
+import velo.render
 import velo.model3d
 
 #include "@VMODROOT/render3d/render3d.h"
@@ -343,18 +343,19 @@ fn (mut g Gpu) texture_from_bytes(key string, bytes []u8) ?GpuTexture {
 		g.textures[key] = GpuTexture{}
 		return none
 	}
-	img := stbi.load_from_memory(bytes.data, bytes.len, desired_channels: 4) or {
+	// decoded outside the GC heap and freed right after the upload (see render.decode_image_bytes)
+	img := render.decode_image_bytes(bytes, key) or {
 		eprintln('[render3d] texture ${key}: ${err}')
 		g.textures[key] = GpuTexture{}
 		return none
 	}
-	px := unsafe { img.data.vbytes(img.width * img.height * 4) }
+	px := unsafe { (&u8(img.data)).vbytes(img.width * img.height * 4) }
 	t := GpuTexture{
 		img: make_rgba_image(px, img.width, img.height)
 		w:   img.width
 		h:   img.height
 	}
-	img.free()
+	render.free_decoded(img)
 	g.textures[key] = t
 	return t
 }

@@ -88,8 +88,8 @@ fn has_atlas_config(p Project) bool {
 }
 
 // build_atlases packs every folder with an atlas.toml into build/atlas/ and returns the files to ship (none when
-// the project has no atlas).
-fn build_atlases(home string, p Project) []GenFile {
+// the project has no atlas). The pages are optimized in place by `opt` (when it is enabled).
+fn build_atlases(home string, p Project, mut opt AssetOptimizer) []GenFile {
 	out := p.build_dir('atlas')
 	if !has_atlas_config(p) {
 		os.rmdir_all(out) or {}
@@ -101,6 +101,9 @@ fn build_atlases(home string, p Project) []GenFile {
 	}
 	mut files := os.ls(out) or { fail(err.msg()) }
 	files.sort()
+	for f in files {
+		opt.optimize_in_place(os.join_path(out, f)) // the pages: only the .png files are touched
+	}
 	return files.map(GenFile{'library/atlas/${it}', os.join_path(out, it)})
 }
 

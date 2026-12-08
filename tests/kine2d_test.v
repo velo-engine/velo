@@ -232,3 +232,129 @@ fn test_controller_drives_animation() {
 	scene.update(0)
 	assert db.loaded_count() == 0
 }
+
+// ---------- IK ----------
+
+// A leg on a 100x180 canvas (one unit = one pixel): hip at the origin, knee 50 below, ankle 100 below, a toe on
+// the foot, and an IK target bone on the root.
+const ik_skel = '{"canvasSize": {"width": 100, "height": 180},
+  "bones": [
+    {"name": "root", "x": 0, "y": 0},
+    {"name": "thigh", "id": "b-thigh", "parent": "root", "x": 0, "y": 0},
+    {"name": "shin", "parent": "b-thigh", "x": 0, "y": 50},
+    {"name": "foot", "parent": "shin", "x": 0, "y": 100},
+    {"name": "toe", "parent": "foot", "x": 10, "y": 100},
+    {"name": "goal", "parent": "root", "x": 60, "y": 30, "rotation": 30}
+  ],
+  "ik": [{"bones": ["b-thigh", "shin"], "target": "goal"}],
+  "animations": {"stand": {"length": 10, "fps": 10, "keyframes": {}}}}'
+
+fn ik_skeleton(extra string) kine2d.SkeletonData {
+	src := if extra == '' { ik_skel } else { ik_skel.replace('"target": "goal"}', '"target": "goal", ${extra}}') }
+	return kine2d.parse_skeleton(src) or { panic(err) }
+}
+
+fn at(s &kine2d.SkeletonData, pose map[string]kine2d.Pose, name string) (f32, f32) {
+	return s.origin(pose[name] or { panic('no ${name}') })
+}
+
+fn dist(ax f32, ay f32, bx f32, by f32) f32 {
+	return f32(math.sqrt((ax - bx) * (ax - bx) + (ay - by) * (ay - by)))
+}
+
+fn test_ik_parse() {
+	s := ik_skeleton('')
+	assert s.ik.len == 1
+	c := s.ik[0]
+	assert c.bones == ['thigh', 'shin'] // ids resolved to names
+	assert c.end == 'foot' // the first bone under the chain's last bone
+	assert c.name == 'goal' && c.target == 'goal' && c.mix == 1 && c.bend == 1 && !c.align_end
+	d := ik_skeleton('"name": "leg", "end": "toe", "mix": 0.5, "bendPositive": false, "alignEnd": true')
+	assert d.ik[0].name == 'leg' && d.ik[0].end == 'toe' && d.ik[0].mix == 0.5 && d.ik[0].bend == -1
+	assert d.ik[0].align_end
+}
+
+fn test_ik_two_bones_reach_the_target() {
+	for bend in [1, -1] {
+		s := ik_skeleton(if bend > 0 { '' } else { '"bendPositive": false' })
+		pose := s.posed(s.animations['stand'], 0)
+		fx, fy := at(s, pose, 'foot')
+		assert close(fx, 60) && close(fy, 30)
+		kx, ky := at(s, pose, 'shin')
+		assert close(dist(kx, ky, 0, 0), 50) && close(dist(kx, ky, fx, fy), 50) // lengths kept
+		// bendPositive: the knee is clockwise (on screen, y down) of the hip -> target line
+		cross := 60 * ky - 30 * kx
+		assert if bend > 0 { cross > 0 } else { cross < 0 }
+		// the toe is carried along: still 10 px from the foot, turned with the shin
+		tx, ty := at(s, pose, 'toe')
+		assert close(dist(tx, ty, fx, fy), 10)
+		shin := pose['shin'] or { panic('') }
+		foot := pose['foot'] or { panic('') }
+		assert close(foot.rotation, shin.rotation) // the foot keeps its angle to the shin
+	}
+}
+
+fn test_ik_out_of_reach_points_at_the_target() {
+	s := ik_skeleton('')
+	mut pose := s.sample_pose(s.animations['stand'], 0)
+	s.apply_ik(mut pose, {
+		'goal': kine2d.IkTarget{300, 0}
+	}, map[string]f32{})
+	gx, gy := at(s, pose, 'goal')
+	assert close(gx, 300) && close(gy, 0) // the target bone moved
+	fx, fy := at(s, pose, 'foot')
+	assert math.abs(fx - 100) < 0.2 && math.abs(fy) < 0.5 // the straight leg points at it
+}
+
+fn test_ik_mix_align_end_and_aim() {
+	s := ik_skeleton('"alignEnd": true')
+	mut keyed := s.sample_pose(s.animations['stand'], 0)
+	mut none_ := keyed.clone()
+	s.apply_ik(mut none_, map[string]kine2d.IkTarget{}, {
+		'goal': f32(0)
+	})
+	fx, fy := at(s, none_, 'foot')
+	assert close(fx, 0) && close(fy, 100) // mix 0 = the keyed pose
+	mut half := keyed.clone()
+	s.apply_ik(mut half, map[string]kine2d.IkTarget{}, {
+		'goal': f32(0.5)
+	})
+	hx, hy := at(s, half, 'foot')
+	assert dist(hx, hy, 0, 100) > 5 && dist(hx, hy, 60, 30) > 5 // partway
+	s.apply_ik(mut keyed, map[string]kine2d.IkTarget{}, map[string]f32{})
+	foot := keyed['foot'] or { panic('') }
+	assert close(foot.rotation, 30) // alignEnd: the target bone's rotation
+	// one bone: aim the thigh's tip (the shin's pivot) at the target
+	a := kine2d.parse_skeleton(ik_skel.replace('"bones": ["b-thigh", "shin"]', '"bones": ["thigh"]'))!
+	assert a.ik[0].end == 'shin'
+	p := a.posed(a.animations['stand'], 0)
+	kx, ky := at(a, p, 'shin')
+	assert close(dist(kx, ky, 0, 0), 50)
+	assert close(ky / kx, f32(30) / 60) // on the hip -> target line
+}
+
+// Kine2D: runtime targets and mixes, the solved pose in meshes and bone_point, world-space targets.
+fn test_component_runtime_ik() {
+	mut node := core.Node.new('Leg')
+	node.position = core.Vec2{100, 0}
+	node.scale = core.Vec2{2, 2}
+	mut k := node.add_component(&kine2d.Kine2D{})
+	k.skeleton = ik_skeleton('"name": "leg"')
+	k.animation = 'stand'
+	assert k.ik_constraints() == ['leg']
+	f := k.bone_point('foot') or { panic('') }
+	assert close(f.x, 60) && close(f.y, 30) // the export's target
+	k.set_ik_target('leg', core.Vec2{-40, 60})
+	g := k.bone_point('foot') or { panic('') }
+	assert close(g.x, -40) && close(g.y, 60)
+	k.set_ik_target_world('leg', core.Vec2{100, 140}) // node at (100, 0) scaled 2: local (0, 70)
+	w := k.bone_point('foot') or { panic('') }
+	assert close(w.x, 0) && close(w.y, 70)
+	k.set_ik_mix('leg', 0)
+	z := k.bone_point('foot') or { panic('') }
+	assert close(z.x, 0) && close(z.y, 100)
+	k.set_ik_mix('leg', -1)
+	k.clear_ik_target('leg')
+	c := k.bone_point('foot') or { panic('') }
+	assert close(c.x, 60) && close(c.y, 30)
+}

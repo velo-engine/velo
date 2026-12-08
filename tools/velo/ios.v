@@ -39,7 +39,8 @@ fn build_ios(home string, p Project, o MobileOptions, sim bool) {
 			'-isysroot', capture(xcrun, ['--sdk', sdk, '--show-sdk-path'])]
 		dir:     p.build_dir(if sim { 'ios-sim' } else { 'ios' })
 	}
-	gen := prepare_mobile_build(home, p)
+	mut opt := new_asset_optimizer(p, o.optimize)
+	gen := prepare_mobile_build(home, p, mut opt)
 	os.mkdir_all(os.join_path(b.dir, 'obj')) or { fail(err.msg()) }
 
 	step('building ${p.name} for ${if sim { 'the iOS Simulator' } else { 'iOS' }} (${if o.release {
@@ -49,7 +50,8 @@ fn build_ios(home string, p Project, o MobileOptions, sim bool) {
 	}})')
 	app := if sim && o.output != '' { o.output } else { os.join_path(b.dir, '${p.bin}.app') }
 	b.compile(home, os.join_path(app, p.bin))
-	b.bundle(app, gen)
+	b.bundle(app, gen, mut opt)
+	opt.report()
 	if sim {
 		must('codesign', ['--force', '--sign', '-', '--timestamp=none', app])
 		step('built ${app}')
@@ -350,14 +352,14 @@ fn insert_before_return(src string, fn_head string, ret string, code string) str
 
 // ---------- bundle ----------
 
-fn (b IosBuild) bundle(app string, gen []GenFile) {
+fn (b IosBuild) bundle(app string, gen []GenFile, mut opt AssetOptimizer) {
 	p := b.p
 	assets := os.join_path(app, 'assets')
 	os.rmdir_all(assets) or {}
 	for rel in packaged_assets(p) {
 		dst := os.join_path(assets, rel)
 		os.mkdir_all(os.dir(dst)) or { fail(err.msg()) }
-		os.cp(os.join_path(p.assets_dir(), rel), dst) or { fail(err.msg()) }
+		os.cp(opt.shipped(os.join_path(p.assets_dir(), rel)), dst) or { fail(err.msg()) }
 	}
 	copy_gen_files(gen, assets)
 	plist := os.join_path(app, 'Info.plist')

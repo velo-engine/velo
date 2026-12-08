@@ -319,7 +319,18 @@ pub fn (s &SkeletonData) skin_for(key string) ?Skin {
 
 // build returns what to draw at `frame`: one DrawPiece per visible slot, back to front.
 pub fn (s &SkeletonData) build(atlas &Atlas, anim ?Animation, frame f32, skin_key string) []DrawPiece {
-	pose := s.sample_pose(anim, frame)
+	return s.build_posed(atlas, anim, frame, skin_key, s.posed(anim, frame))
+}
+
+// posed: the keyed pose at `frame` with the IK constraints applied (no runtime overrides).
+pub fn (s &SkeletonData) posed(anim ?Animation, frame f32) map[string]Pose {
+	mut pose := s.sample_pose(anim, frame)
+	s.apply_ik(mut pose, map[string]IkTarget{}, map[string]f32{})
+	return pose
+}
+
+// build_posed: like build, with the bone poses given (e.g. Kine2D.pose(), IK targets moved at runtime).
+pub fn (s &SkeletonData) build_posed(atlas &Atlas, anim ?Animation, frame f32, skin_key string, pose map[string]Pose) []DrawPiece {
 	skin := s.skin_for(skin_key)
 	mut out := []DrawPiece{}
 	for slot in s.slots_at(anim, frame) {
@@ -338,8 +349,139 @@ pub fn (s &SkeletonData) build(atlas &Atlas, anim ?Animation, frame f32, skin_ke
 	return out
 }
 
+// ---------- IK ----------
+
+// IkTarget — a runtime target for a constraint (Kine2D.set_ik_target): pixels from the canvas center, y down
+// (the node's local space, like the meshes).
+pub struct IkTarget {
+pub mut:
+	x f32
+	y f32
+}
+
+// apply_ik solves every IK constraint in order on `pose` (absolute, as sample_pose returns it). `targets` move a
+// constraint's target bone (and the bones under it) before solving; `mixes` override a constraint's mix.
+// A bone turned by IK carries every bone below it along, as if it were keyed that way.
+pub fn (s &SkeletonData) apply_ik(mut pose map[string]Pose, targets map[string]IkTarget, mixes map[string]f32) {
+	for c in s.ik {
+		mix := mixes[c.name] or { c.mix }
+		if t := targets[c.name] {
+			if tp := pose[c.target] {
+				ox, oy := s.origin(tp)
+				s.shift(mut pose, s.subtree(c.target), t.x - ox, t.y - oy)
+			}
+		}
+		if mix <= 0 || c.bones.len == 0 {
+			continue
+		}
+		s.solve_ik(mut pose, c, mix)
+	}
+}
+
+fn (s &SkeletonData) solve_ik(mut pose map[string]Pose, c IkConstraint, mix f32) {
+	tp := pose[c.target] or { return }
+	ep := pose[c.end] or { return }
+	up := pose[c.bones[0]] or { return }
+	tx, ty := s.origin(tp)
+	ux, uy := s.origin(up)
+	ex, ey := s.origin(ep)
+	if c.bones.len == 1 {
+		// aim: turn the bone so its tip points at the target
+		d := wrap_deg(angle(tx - ux, ty - uy) - angle(ex - ux, ey - uy))
+		s.turn(mut pose, s.subtree(c.bones[0]), ux, uy, d * mix)
+	} else {
+		lp := pose[c.bones[1]] or { return }
+		lx, ly := s.origin(lp)
+		l1 := hypot(lx - ux, ly - uy)
+		l2 := hypot(ex - lx, ey - ly)
+		if l1 < 1e-4 || l2 < 1e-4 {
+			return
+		}
+		// upper bone: the law of cosines on the triangle root / joint / target (reach clamped)
+		dist := f32(math.max(math.abs(l1 - l2) + 1e-3, math.min(l1 + l2 - 1e-3, hypot(tx - ux, ty - uy))))
+		cos_a := (l1 * l1 + dist * dist - l2 * l2) / (2 * l1 * dist)
+		a := f32(math.acos(math.max(-1.0, math.min(1.0, f64(cos_a))))) * rad_to_deg
+		want := angle(tx - ux, ty - uy) + f32(c.bend) * a
+		d1 := wrap_deg(want - angle(lx - ux, ly - uy))
+		s.turn(mut pose, s.subtree(c.bones[0]), ux, uy, d1 * mix)
+		// lower bone: point the tip at the target from where the joint is now
+		lp2 := pose[c.bones[1]] or { return }
+		ep2 := pose[c.end] or { return }
+		jx, jy := s.origin(lp2)
+		fx, fy := s.origin(ep2)
+		d2 := wrap_deg(angle(tx - jx, ty - jy) - angle(fx - jx, fy - jy))
+		s.turn(mut pose, s.subtree(c.bones[1]), jx, jy, d2 * mix)
+	}
+	if c.align_end {
+		e := pose[c.end] or { return }
+		t := pose[c.target] or { return }
+		ex2, ey2 := s.origin(e)
+		s.turn(mut pose, s.subtree(c.end), ex2, ey2, wrap_deg(t.rotation - e.rotation) * mix)
+	}
+}
+
+// subtree: `name` and every bone below it.
+fn (s &SkeletonData) subtree(name string) []string {
+	mut out := [name]
+	mut i := 0
+	for i < out.len {
+		for b in s.bones {
+			if b.parent != '' && b.name !in out && s.bone_name(b.parent) == out[i] {
+				out << b.name
+			}
+		}
+		i++
+	}
+	return out
+}
+
+// turn rotates the bones `names` by `deg` around (px, py) (pixels): their positions and rotations.
+fn (s &SkeletonData) turn(mut pose map[string]Pose, names []string, px f32, py f32, deg f32) {
+	if deg == 0 {
+		return
+	}
+	for n in names {
+		mut p := pose[n] or { continue }
+		x, y := s.origin(p)
+		rx, ry := rotate(x - px, y - py, deg)
+		p.x = (px + rx) * 100 / s.canvas_width
+		p.y = (py + ry) * 180 / s.canvas_height
+		p.rotation += deg
+		pose[n] = p
+	}
+}
+
+// shift moves the bones `names` by (dx, dy) pixels.
+fn (s &SkeletonData) shift(mut pose map[string]Pose, names []string, dx f32, dy f32) {
+	for n in names {
+		mut p := pose[n] or { continue }
+		p.x += dx * 100 / s.canvas_width
+		p.y += dy * 180 / s.canvas_height
+		pose[n] = p
+	}
+}
+
+const rad_to_deg = f32(180 / math.pi)
+
+fn angle(x f32, y f32) f32 {
+	return f32(math.atan2(f64(y), f64(x))) * rad_to_deg
+}
+
+fn hypot(x f32, y f32) f32 {
+	return f32(math.sqrt(f64(x * x + y * y)))
+}
+
+// wrap_deg: the same turn in -180..180.
+fn wrap_deg(d f32) f32 {
+	mut r := f32(math.fmod(f64(d) + 180, 360))
+	if r < 0 {
+		r += 360
+	}
+	return r - 180
+}
+
 // origin: a pose's position in pixels from the canvas center.
-fn (s &SkeletonData) origin(p Pose) (f32, f32) {
+pub fn (s &SkeletonData) origin(p Pose) (f32, f32) {
 	return p.x * s.canvas_width / 100, p.y * s.canvas_height / 180
 }
 
