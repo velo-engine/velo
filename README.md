@@ -1319,7 +1319,7 @@ name = "My Game"            # name under the icon
 id = "com.example.mygame"   # bundle / package ID
 version = "1.0.0"
 build = 1                   # increase for every store upload
-orientation = "landscape"   # landscape | portrait | any (iOS only for now)
+orientation = "landscape"   # landscape | portrait | any (iOS and Android)
 icon = "icon.png"           # square PNG, 1024x1024
 
 [android]
@@ -1408,7 +1408,7 @@ Limits:
 - Scene hot reload **resets game state** (score, positions) because the whole tree is rebuilt.
 - Not yet available: physics joints,
   removing prefab components via override, a `library/` directory caching import results.
-- Mobile: Android ignores `app.orientation` (it follows the device), and the iOS build patches two V 0.5.2 issues in the generated C (see `tools/velo/ios.v`).
+- Mobile: `app.orientation` locks both iOS and Android (Android via `android:screenOrientation`, see `ensure_screen_orientation` in `tools/velo/android.v`); the iOS build patches two V 0.5.2 issues in the generated C (see `tools/velo/ios.v`).
 - Editor: no copy/paste between scenes, multi-selection,
   save prompt when closing the window, or per-field "Revert" to the prefab value.
 - Small note about `gg` 0.5.x: creating an image mid-frame leaves the cached image not yet uploaded to the GPU;

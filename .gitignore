@@ -12,3 +12,4 @@ library/
 build/
 # WebGL runtime build tools (npm install in webgl/)
 webgl/node_modules/
+tools/atlas

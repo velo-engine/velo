@@ -11,7 +11,7 @@ struct Project {
 	id          string // bundle ID / package ID, reverse-DNS
 	version     string // user-visible version, e.g. 1.2.0
 	build       int    // build number: Android versionCode / iOS CFBundleVersion, must increase for store uploads
-	orientation string // landscape | portrait | any (iOS; Android follows the device)
+	orientation string // landscape | portrait | any (iOS and Android)
 	icon        string // absolute path to a square PNG (1024x1024 recommended), or ''
 	exclude     []string // [build] exclude: extra asset patterns (glob, on the path or the file name) not to ship
 	// [build] PNG optimization of the shipped copies (see optimize.v)
@@ -205,7 +205,7 @@ name = "{{name}}"                 # name shown under the app icon
 id = "com.example.{{id}}"         # bundle / package ID, must be unique per app
 version = "1.0.0"
 build = 1                         # increase for every store upload
-orientation = "landscape"         # landscape | portrait | any (iOS; Android follows the device)
+orientation = "landscape"         # landscape | portrait | any (iOS and Android)
 # icon = "icon.png"               # square PNG, 1024x1024
 
 [android]

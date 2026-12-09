@@ -117,6 +117,42 @@ fn ensure_vactivity(vab_exe string) {
 	}
 }
 
+// ensure_screen_orientation sets android:screenOrientation on the VActivity in vab's base AndroidManifest.xml from
+// app.orientation in velo.toml (landscape | portrait | any), so Android locks the game like iOS does. vab copies that
+// file into every package it builds, so it is rewritten before each build; "any" keeps the device's choice
+// (unspecified), the value the manifest had before.
+fn ensure_screen_orientation(vab_exe string, orientation string) {
+	screen := match orientation {
+		'portrait' { 'portrait' }
+		'landscape' { 'landscape' }
+		else { 'unspecified' }
+	}
+	vab_dir := os.dir(vab_exe)
+	candidates := [
+		os.join_path(vab_dir, 'platforms', 'android', 'AndroidManifest.xml'),
+		os.join_path(os.vmodules_dir(), 'vab', 'platforms', 'android', 'AndroidManifest.xml'),
+	]
+	activity := '<activity android:name="io.v.android.VActivity"'
+	for path in candidates {
+		if !os.is_file(path) {
+			continue
+		}
+		src := os.read_file(path) or { continue }
+		mut lines := src.split_into_lines()
+		for i, line in lines {
+			if line.contains(activity) {
+				// drop any screenOrientation a previous build wrote, then set the one for this project
+				head := line.all_before(' android:screenOrientation=')
+				lines[i] = head.replace(activity, '${activity} android:screenOrientation="${screen}"')
+			}
+		}
+		out := lines.join('\n') + if src.ends_with('\n') { '\n' } else { '' }
+		if out != src {
+			os.write_file(path, out) or { fail('cannot write ${path}: ${err}') }
+		}
+	}
+}
+
 // ensure_java_home points JAVA_HOME at a JDK for vab (keytool, jarsigner, ...), falling back to the one bundled
 // with Android Studio. vab runs the JDK tools through a shell without quoting, so a path with spaces (like
 // "Android Studio.app") is replaced by a space-free symlink in the user cache directory.
@@ -215,6 +251,7 @@ fn install_module_android_glue(p Project) {
 fn build_android(home string, p Project, o MobileOptions) {
 	vab := find_vab()
 	ensure_vactivity(vab)
+	ensure_screen_orientation(vab, p.orientation)
 	load_android_env(p)
 	ensure_java_home()
 	mut opt := new_asset_optimizer(p, o.optimize)
