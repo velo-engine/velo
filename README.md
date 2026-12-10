@@ -69,7 +69,7 @@ assets/      asset database, .meta files, references, hot reload
 serialize/   .scene format, prefabs and overrides, component registry
 render/      2D renderer, sprites, UI, particles, tile maps, lighting, animators
 render3d/    3D renderer and components
-model3d/     FBX import and model data (no GPU)
+model3d/     FBX and glTF/GLB import, model data (no GPU)
 audio/       mixer, sound decoding, AudioSource
 physics/     Box2D bindings: bodies, colliders, joints, queries
 kine2d/      Kine2D and Spine 4.2 skeletal animation

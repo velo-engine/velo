@@ -30,7 +30,7 @@ node Main {
   }
   node Hero {
     Transform3D { }
-    SkinnedModel3D { model = @asset("a3d0f8b1")  clip = "mixamo.com"  rim = 0.25 }   # an .fbx file
+    SkinnedModel3D { model = @asset("a3d0f8b1")  clip = "mixamo.com"  rim = 0.25 }   # an .fbx, .glb or .gltf file
   }
   node Torch {
     Transform3D { position = [3, 1.4, 2] }
@@ -63,7 +63,7 @@ node Main {
 
 ## Models and skinned animation
 
-See [models-and-animation.md](models-and-animation.md) for FBX import, skinning and clips.
+See [models-and-animation.md](models-and-animation.md) for FBX and glTF/GLB import, skinning and clips.
 
 ## Demo
 
@@ -74,5 +74,5 @@ See [models-and-animation.md](models-and-animation.md) for FBX import, skinning 
 - No real-time shadow maps. Round blob shadows are used instead.
 - No normal maps and no PBR materials.
 - One UV set per mesh.
-- ASCII FBX and glTF are not read.
+- ASCII FBX is not read. glTF is read without Draco compression, morph targets or PBR maps.
 - The editor's scene view does not show the 3D world.

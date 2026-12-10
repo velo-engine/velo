@@ -56,6 +56,6 @@ r.is_set() bool
 | `Font` | A `.ttf` or `.otf` file |
 | `Shader` | A `.glsl` file |
 | `AudioClip` | A `.wav` or `.ogg` file |
-| `Model` | A `.fbx` file |
+| `Model` | A `.fbx`, `.glb` or `.gltf` file |
 
 `AssetKind` values: texture, scene, text, font, shader, audio, model.

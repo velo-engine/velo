@@ -9,7 +9,7 @@ pub enum AssetKind {
 	text
 	font
 	shader
-	model // a 3D model (.fbx), read by velo.model3d
+	model // a 3D model (.fbx, .glb, .gltf), read by velo.model3d
 }
 
 pub fn kind_from_ext(path string) AssetKind {
@@ -21,7 +21,7 @@ pub fn kind_from_ext(path string) AssetKind {
 		'txt', 'json', 'md', 'csv', 'anim', 'tilerules', 'atlas' { .text } // .atlas: Spine/libGDX texture atlas
 		'ttf', 'otf' { .font }
 		'glsl', 'frag' { .shader }
-		'fbx' { .model }
+		'fbx', 'glb', 'gltf' { .model }
 		else { .unknown }
 	}
 }
@@ -155,7 +155,7 @@ pub mut:
 	version int
 }
 
-// Model — a 3D model file (.fbx) for velo.render3d (`model` fields). velo.model3d parses it on first use; only the
+// Model — a 3D model file (.fbx, .glb, .gltf) for velo.render3d (`model` fields). velo.model3d parses it on first use; only the
 // path is kept here, so the asset layer stays free of 3D code.
 pub struct Model {
 pub:

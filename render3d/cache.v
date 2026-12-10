@@ -39,7 +39,7 @@ fn acquire_model(mut db assets.AssetDatabase, id string) &model3d.Model {
 		}
 		return unsafe { nil }
 	}
-	m := model3d.load_fbx(a.path) or {
+	m := model3d.load_model(a.path) or {
 		eprintln('[render3d] ${err}')
 		unsafe { nil }
 	}

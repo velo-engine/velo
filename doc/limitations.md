@@ -44,7 +44,7 @@ This page lists what is not available yet, collected from the individual guides.
 - No real-time shadow maps; blob shadows are used.
 - No normal maps or PBR materials.
 - One UV set per mesh.
-- ASCII FBX and glTF are not read.
+- ASCII FBX is not read. glTF/GLB is read without Draco compression, morph targets or PBR maps.
 - The editor scene view does not show the 3D world.
 
 ## WebGL runtime
