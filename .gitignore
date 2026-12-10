@@ -13,3 +13,6 @@ build/
 # WebGL runtime build tools (npm install in webgl/)
 webgl/node_modules/
 tools/atlas
+
+# user-local bin folder (not part of the project)
+/~/.local/bin/
