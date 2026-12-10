@@ -173,7 +173,7 @@ fn (mut r Renderer) apply_lighting(scene &core.Scene, window core.Affine2) {
 	}
 	res := int(math.clamp(lighting.resolution, 1, 8))
 	r.light_target(math.max(pw / res, 1), math.max(ph / res, 1))
-	cam := scene.view_matrix()
+	cam := r.light_camera
 	s := r.ctx.scale
 	t := scene.time
 

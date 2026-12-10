@@ -523,6 +523,13 @@ fn scale_value(v f32, snap bool) f32 {
 
 // cancel_transform_drag restores the transform from before the drag (Esc).
 fn (mut e Editor) cancel_transform_drag() bool {
+	if e.drag == .gizmo3 {
+		e.cancel_gizmo3()
+		e.drag = .none
+		e.drag_node = unsafe { nil }
+		e.drag_active = false
+		return true
+	}
 	if e.drag !in [.gizmo, .move_node] {
 		return false
 	}

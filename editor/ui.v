@@ -70,6 +70,7 @@ enum TargetKind {
 	node_prop
 	comp_field
 	prompt
+	search // a filter box (field = which one)
 }
 
 // EditTarget — what the input field being edited points to (applied on commit).
@@ -92,6 +93,7 @@ mut:
 	released      bool
 	double        bool
 	right_down    bool
+	right_pressed bool // right button just pressed this frame
 	middle_down   bool
 	scroll        f32
 	last_click_ms i64
@@ -126,6 +128,7 @@ fn (mut u Ui) on_mouse_down(button gg.MouseButton) {
 		}
 		.right {
 			u.right_down = true
+			u.right_pressed = true
 		}
 		.middle {
 			u.middle_down = true
@@ -152,6 +155,7 @@ fn (mut u Ui) on_mouse_up(button gg.MouseButton) {
 
 fn (mut u Ui) end_frame() {
 	u.pressed = false
+	u.right_pressed = false
 	u.released = false
 	u.double = false
 	u.scroll = 0

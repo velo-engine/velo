@@ -1,6 +1,7 @@
 module editor
 
 import gg
+import sokol.sgl
 import time
 import velo.core
 import velo.assets
@@ -8,8 +9,10 @@ import velo.serialize
 import velo.render
 import velo.audio
 import velo.scenedoc
+import velo.render3d
 
-// Scene/prefab editor: Hierarchy + Scene view + Inspector + Assets, with test runs (Play) right inside the editor.
+// Scene/prefab editor: Hierarchy + Scene view (2D or 3D) + Inspector + Assets, with test runs (Play) right inside
+// the editor. The 3D components of velo.render3d are registered too, so 3D scenes are edited in a 3D view.
 //
 //   mut ed := editor.new(assets_dir: 'assets', scene: 'scenes/main.scene')!
 //   ed.register[PlayerController]()      // game component, same as app.register
@@ -33,6 +36,7 @@ enum Modal {
 	save_as
 	make_prefab
 	new_node
+	rename
 	confirm_discard
 }
 
@@ -52,6 +56,11 @@ enum DragKind {
 	gizmo     // dragging a move/rotate/scale gizmo handle
 	paint     // painting tiles on a TileMap (see tilemap.v)
 	slice     // dragging a 9-slice border line in the Inspector (see sprite.v)
+	gizmo3    // dragging a 3D gizmo handle (see view3d.v)
+	orbit     // turning the 3D view around its pivot
+	pan3      // moving the 3D view's pivot
+	split     // dragging a border between panels (see layout.v)
+	color     // dragging a slider of the color picker (see colorpick.v)
 }
 
 @[heap]
@@ -111,7 +120,34 @@ mut:
 	slice_edge   int       // border being dragged: 0 left, 1 top, 2 right, 3 bottom
 	slice_origin core.Vec2 // screen position of the preview frame's top-left corner
 	slice_k      f32       // preview scale (screen pixels per texture pixel)
+	// 3D view (see view3d.v)
+	mode      ViewMode
+	r3d       &render3d.Renderer3D = unsafe { nil }
+	cam3      OrbitCamera
+	cam3d     &render3d.Camera3D = &render3d.Camera3D{}
+	vp3       core.Mat4 = core.Mat4.identity() // world -> clip space of the 3D view this frame
+	vp3_rect  Rect
+	eye3      core.Vec3
+	g3        Gizmo3
+	pass3     Pass3 // what end_frame_pass draws in 3D this frame
+	keys_held map[int]bool
+	flying    bool // W A S D moved the 3D camera while the right button was held: no tool shortcut
+	show_grid bool = true
+	lights_2d bool = true // preview core.Lighting + Light2D in the 2D view
+	// layout (see layout.v)
+	left_w     f32 = 280
+	right_w    f32 = 360
+	hier_frac  f32 = 0.58
+	split_kind int // 0 left column, 1 right column, 2 hierarchy / assets
+	view_bar   Rect
+	// popup menus (see menus.v)
+	menu MenuState
+	// color picker (see colorpick.v)
+	picker ColorPicker
 	// panel
+	hier_filter    string
+	asset_filter   string
+	insp_closed    map[string]bool // inspector sections folded, by component name
 	collapsed      map[string]bool // keyed by node path (survives undo)
 	hier_rows      []HierRow
 	hier_list      Rect
@@ -161,6 +197,7 @@ pub fn new(cfg Config) !&Editor {
 	mut reg := serialize.new_registry()
 	render.register_builtins(mut reg)
 	audio.register_builtins(mut reg)
+	render3d.register_builtins(mut reg)
 	return &Editor{
 		cfg:        cfg
 		db:         db
@@ -194,6 +231,7 @@ pub fn (mut e Editor) run() {
 fn on_init(mut e Editor) {
 	e.renderer = render.new_renderer(e.ctx, e.db)
 	e.renderer.show_shapes = true
+	e.r3d = render3d.new_renderer(e.db)
 	audio.start() // sounds play while playing the scene
 	if e.cfg.scene != '' {
 		e.open_doc(e.cfg.scene)
@@ -202,6 +240,7 @@ fn on_init(mut e Editor) {
 		e.doc = scenedoc.new_empty(mut e.loader, 'Scene')
 	}
 	e.frame_all()
+	e.frame_all3()
 	e.last_ticks = time.ticks()
 }
 
@@ -239,14 +278,20 @@ fn on_frame(mut e Editor) {
 		e.doc.scene.time += dt
 		e.doc.scene.real_time += dt
 	}
+	e.fly3(dt)
 
 	e.ctx.begin()
+	// sokol_gl's default pipeline writes depth, which would hide the 3D pass under the panels' fills: draw the
+	// whole 2D UI with the alpha pipeline (no depth writes) instead
+	sgl.load_pipeline(e.ctx.pipeline.alpha)
+	render.use_world_layer()
+	e.pass3 = Pass3{}
 	e.ui.layer = 0
 	e.ui.modal = e.modal != .none
 	e.ui.reset_clip()
 	e.layout_and_draw()
 	e.ui.reset_clip()
-	e.ctx.end()
+	e.end_frame_pass()
 
 	e.finish_drag()
 	e.ui.end_frame()
@@ -258,43 +303,31 @@ fn on_frame(mut e Editor) {
 	}
 }
 
-// preview_tree animates the edited scene's render.Previewable components (particles) while not playing.
+// preview_tree animates the edited scene's render.Previewable components (particles) while not playing, and
+// keeps the 3D ones drawable: models load, 3D particles run (their update changes no saved field).
 fn preview_tree(mut n core.Node, dt f32) {
 	if !n.active {
 		return
 	}
 	for mut c in n.components {
-		if c.enabled && mut c is render.Previewable {
+		if !c.enabled {
+			continue
+		}
+		if mut c is render.Previewable {
 			c.preview(dt)
+		} else if mut c is render3d.Particles3D {
+			c.update(dt)
+		} else if mut c is render3d.MeshRenderer3D {
+			c.update(dt)
+		} else if mut c is render3d.SkinnedModel3D {
+			if c.data == unsafe { nil } {
+				c.update(0) // loads the model and poses it
+			}
 		}
 	}
 	for mut ch in n.children {
 		preview_tree(mut ch, dt)
 	}
-}
-
-fn (mut e Editor) layout_and_draw() {
-	w := e.ui.win_w
-	h := e.ui.win_h
-	toolbar_h := f32(36)
-	status_h := f32(24)
-	left_w := f32(270)
-	right_w := f32(340)
-	body_y := toolbar_h
-	body_h := h - toolbar_h - status_h
-	hier_h := f32(int(body_h * 0.58))
-
-	e.view_rect = Rect{left_w, body_y, w - left_w - right_w, body_h}
-	e.draw_scene_view(e.view_rect)
-	e.draw_hierarchy(Rect{0, body_y, left_w, hier_h})
-	e.draw_assets(Rect{0, body_y + hier_h, left_w, body_h - hier_h})
-	e.draw_inspector(Rect{w - right_w, body_y, right_w, body_h})
-	e.draw_toolbar(Rect{0, 0, w, toolbar_h})
-	e.draw_status(Rect{0, h - status_h, w, status_h})
-	e.draw_drag_ghost()
-	e.draw_add_component_menu()
-	e.draw_dropdown()
-	e.draw_modal()
 }
 
 fn (mut e Editor) poll_assets() {
@@ -327,6 +360,8 @@ fn on_event(ev &gg.Event, mut e Editor) {
 			}
 		}
 		.mouse_down {
+			// a press may arrive without a preceding move (tablet, touch, remote input): use its own position
+			e.ui.mouse = core.vec2(ev.mouse_x, ev.mouse_y)
 			e.ui.on_mouse_down(ev.mouse_button)
 			if e.play != unsafe { nil } && e.view_rect.has(e.ui.mouse) && ev.mouse_button == .left {
 				e.play_input.mouse_press()
@@ -347,11 +382,14 @@ fn on_event(ev &gg.Event, mut e Editor) {
 		.char {
 			if e.ui.focus != '' {
 				e.ui.on_char(ev.char_code)
+			} else if e.menu.open {
+				e.menu_char(ev.char_code)
 			} else if e.play != unsafe { nil } {
 				e.play_input.type_char(ev.char_code)
 			}
 		}
 		.key_down {
+			e.keys_held[int(ev.key_code)] = true
 			if ev.key_repeat && e.play != unsafe { nil } && e.ui.focus == '' {
 				e.play_input.key_repeat(int(ev.key_code))
 			} else {
@@ -359,6 +397,7 @@ fn on_event(ev &gg.Event, mut e Editor) {
 			}
 		}
 		.key_up {
+			e.keys_held[int(ev.key_code)] = false
 			if e.play != unsafe { nil } {
 				e.play_input.key_up(int(ev.key_code))
 			}
@@ -383,6 +422,14 @@ fn (mut e Editor) on_key_down(key gg.KeyCode) {
 	if e.modal != .none {
 		if key == .escape {
 			e.close_modal()
+		}
+		return
+	}
+	if e.menu.open {
+		if key == .escape {
+			e.close_menu()
+		} else {
+			e.menu_key(key)
 		}
 		return
 	}
@@ -427,12 +474,25 @@ fn (mut e Editor) on_key_down(key gg.KeyCode) {
 
 		return
 	}
+	// right mouse held in the 3D view: W A S D Q E fly the camera (see fly3)
+	if e.mode == .d3 && e.ui.right_down && e.view_rect.has(e.ui.mouse)
+		&& key in [.w, .a, .s, .d, .q, .e] {
+		return
+	}
+	if e.ui.alt() && key in [.up, .down] {
+		e.move_selected(if key == .up { -1 } else { 1 })
+		return
+	}
 	match key {
 		.delete, .backspace {
 			e.delete_selected()
 		}
 		.f {
-			e.frame_selected()
+			if e.mode == .d3 {
+				e.frame_selected3()
+			} else {
+				e.frame_selected()
+			}
 		}
 		.escape {
 			if e.cancel_transform_drag() {
@@ -441,6 +501,7 @@ fn (mut e Editor) on_key_down(key gg.KeyCode) {
 			} else {
 				e.add_menu_open = false
 				e.dd_open = false
+				e.picker.open = false
 			}
 		}
 		.b {
@@ -465,17 +526,26 @@ fn (mut e Editor) on_key_down(key gg.KeyCode) {
 			e.set_tool(.scale)
 		}
 		.y {
-			e.set_tool(.anchor)
+			if e.mode == .d2 {
+				e.set_tool(.anchor)
+			}
 		}
 		.u {
-			e.set_tool(.size)
+			if e.mode == .d2 {
+				e.set_tool(.size)
+			}
+		}
+		.f2 {
+			e.rename_selected()
 		}
 		.t {
 			e.tool_local = !e.tool_local
 			e.set_status(if e.tool_local { 'local axes' } else { 'global axes' }, false)
 		}
 		.left, .right, .up, .down {
-			e.nudge(key)
+			if e.mode == .d2 {
+				e.nudge(key)
+			}
 		}
 		else {}
 	}
@@ -509,7 +579,9 @@ fn (mut e Editor) open_doc(key string) {
 	e.collapsed.clear()
 	e.hier_scroll = 0
 	e.insp_scroll = 0
+	e.pick_view_mode()
 	e.frame_all()
+	e.frame_all3()
 	e.set_status('opened ${next.path}', false)
 }
 
@@ -537,6 +609,7 @@ fn (mut e Editor) run_pending() {
 			e.doc.close()
 			e.doc = scenedoc.new_empty(mut e.loader, 'Scene')
 			e.frame_all()
+			e.frame_all3()
 			e.set_status('new scene — Ctrl+Shift+S to save', false)
 		}
 		.none {}
@@ -630,10 +703,18 @@ fn (mut e Editor) nudge(key gg.KeyCode) {
 	}
 }
 
-// add_asset_to_scene: prefab -> instance; texture -> new node with a Sprite. `at` is the world position (if any).
+// add_asset_to_scene: prefab -> instance; texture -> new node with a Sprite (a textured plane in the 3D view);
+// 3D model -> new node with a Transform3D and a SkinnedModel3D (a MeshRenderer3D when it has no bones).
+// `at` is the world position in the 2D view (if any); add_asset_at's `at3` the point in the 3D world.
 fn (mut e Editor) add_asset_to_scene(id string, mut parent core.Node, at ?core.Vec2) {
+	e.add_asset_at(id, mut parent, at, none)
+}
+
+fn (mut e Editor) add_asset_at(id string, mut parent core.Node, at ?core.Vec2, at3 ?core.Vec3) {
 	entry := e.db.entry(id) or { return }
 	depth := e.doc.undo_depth()
+	name := entry.path.all_after_last('/').all_before_last('.')
+	in_3d := e.mode == .d3
 	mut n := unsafe { &core.Node(nil) }
 	match entry.kind {
 		.scene {
@@ -643,18 +724,41 @@ fn (mut e Editor) add_asset_to_scene(id string, mut parent core.Node, at ?core.V
 			}
 		}
 		.texture {
-			name := entry.path.all_after_last('/').all_before_last('.')
 			n = e.doc.add_node(mut parent, name) or {
 				e.report(err)
 				return
 			}
-			e.doc.add_component(mut n, 'Sprite') or {
+			if in_3d {
+				e.add_comp(mut n, 'Transform3D', {})
+				e.add_comp(mut n, 'MeshRenderer3D', {
+					'mesh':    serialize.Value('plane')
+					'texture': serialize.Value(id)
+				})
+			} else {
+				e.add_comp(mut n, 'Sprite', {
+					'texture': serialize.Value(id)
+				})
+			}
+		}
+		.model {
+			n = e.doc.add_node(mut parent, name) or {
 				e.report(err)
 				return
 			}
-			e.doc.set_field(mut n, 0, 'texture', serialize.Value(id)) or {
-				e.report(err)
-				return
+			e.add_comp(mut n, 'Transform3D', {})
+			e.add_comp(mut n, 'SkinnedModel3D', {
+				'model': serialize.Value(id)
+			})
+			idx := e.comp_index(n, 'SkinnedModel3D')
+			if sk := n.get_component[render3d.SkinnedModel3D]() {
+				if idx >= 0 && sk.data != unsafe { nil } && sk.data.bones.len == 0
+					&& sk.data.clips.len == 0 {
+					// a rigid model: drawn by MeshRenderer3D (no skinning, no animator)
+					e.doc.remove_component(mut n, idx) or {}
+					e.add_comp(mut n, 'MeshRenderer3D', {
+						'model': serialize.Value(id)
+					})
+				}
 			}
 		}
 		else {
@@ -663,12 +767,44 @@ fn (mut e Editor) add_asset_to_scene(id string, mut parent core.Node, at ?core.V
 		}
 	}
 
-	if p := at {
+	if p := at3 {
+		if mut t := n.get_component[render3d.Transform3D]() {
+			t.position = render3d.world_matrix(parent).inverse().transform_point(p)
+		}
+	} else if p := at {
 		n.set_world_position(p)
 	}
+	e.doc.select(n)
 	e.doc.collapse_undo(depth) // add node + assign texture/position = one undo step
 	e.collapsed.delete(e.doc.rel_path(parent))
 	e.set_status('added ${entry.path}', false)
+}
+
+// add_comp adds a component (if the node has none of that type) and sets some of its fields; errors go to the
+// status bar.
+fn (mut e Editor) add_comp(mut n core.Node, name string, fields map[string]serialize.Value) {
+	if e.comp_index(n, name) < 0 {
+		e.doc.add_component(mut n, name) or {
+			e.report(err)
+			return
+		}
+	}
+	idx := e.comp_index(n, name)
+	if idx < 0 {
+		return
+	}
+	for k, v in fields {
+		e.doc.set_field(mut n, idx, k, v) or { e.report(err) }
+	}
+}
+
+fn (e &Editor) comp_index(n &core.Node, name string) int {
+	for i, c in n.components {
+		if core.short_type_name(c.type_name()) == name {
+			return i
+		}
+	}
+	return -1
 }
 
 fn (mut e Editor) start_play() {
@@ -681,6 +817,10 @@ fn (mut e Editor) start_play() {
 		return
 	}
 	e.play_input = &core.Input{}
+	e.cancel_transform_drag()
+	if e.mode == .d3 {
+		e.frame_all() // the 3D game draws inside the game frame of the view
+	}
 	e.setup_play_scene(mut s)
 	e.play = s
 	e.play_selected = unsafe { nil }
@@ -751,6 +891,10 @@ fn (mut e Editor) commit_edit() {
 	e.ui.unfocus()
 	if t.kind == .prompt {
 		e.confirm_modal(text)
+		return
+	}
+	if t.kind == .search {
+		e.set_search(t.field, text)
 		return
 	}
 	if t.kind == .none || !e.doc.contains(t.node) {
@@ -872,6 +1016,12 @@ fn (mut e Editor) confirm_modal(text string) {
 			}
 			e.set_status('created prefab ${e.db.path_of(n.prefab_id) or { text }}', false)
 		}
+		.rename {
+			if e.doc.has_selection() && text.trim_space() != '' {
+				mut n := e.doc.selected
+				e.doc.rename(mut n, text.trim_space()) or { e.report(err) }
+			}
+		}
 		.new_node {
 			depth := e.doc.undo_depth()
 			e.add_node()
@@ -899,6 +1049,7 @@ fn (mut e Editor) draw_modal() {
 		.save_as { 'Save scene as (path within the assets directory)' }
 		.make_prefab { 'Create prefab from the selected node (new file path)' }
 		.new_node { 'New node name' }
+		.rename { 'Rename node' }
 		.confirm_discard { e.modal_message }
 		.none { '' }
 	}
@@ -931,87 +1082,3 @@ fn (mut e Editor) draw_modal() {
 	e.ui.layer = 0
 }
 
-// ---------- Toolbar and status bar ----------
-
-fn (mut e Editor) draw_toolbar(r Rect) {
-	playing := e.play != unsafe { nil }
-	e.ui.fill(r, if playing { c_play } else { c_header })
-	e.ui.ctx.draw_line(r.x, r.y + r.h - 1, r.x + r.w, r.y + r.h - 1, c_border)
-	mut x := r.x + 8
-	y := r.y + 5
-	h := r.h - 10
-	editing := !playing
-	if e.ui.button(Rect{x, y, 54, h}, 'New', editing) {
-		e.request(.new_doc, '')
-	}
-	x += 58
-	if e.ui.button(Rect{x, y, 54, h}, 'Save', editing) {
-		e.save()
-	}
-	x += 58
-	if e.ui.button(Rect{x, y, 90, h}, 'Save as…', editing) {
-		e.ask_save_as()
-	}
-	x += 104
-	if e.ui.button(Rect{x, y, 80, h}, 'Undo', editing && e.doc.can_undo()) {
-		e.undo()
-	}
-	x += 84
-	if e.ui.button(Rect{x, y, 70, h}, 'Redo', editing && e.doc.can_redo()) {
-		e.redo()
-	}
-	x += 88
-	if e.ui.toggle_button(Rect{x, y, 80, h}, if playing { '■ Stop' } else { '▶ Play' },
-		playing, c_ok)
-	{
-		if playing {
-			e.stop_play()
-		} else {
-			e.start_play()
-		}
-	}
-	x += 96
-	for t in [GizmoTool.move, .rotate, .scale, .anchor, .size] {
-		label, key, bw := match t {
-			.move { 'Move', 'W', f32(64) }
-			.rotate { 'Rotate', 'E', f32(72) }
-			.scale { 'Scale', 'R', f32(64) }
-			.anchor { 'Anchor', 'Y', f32(74) }
-			.size { 'Size', 'U', f32(60) }
-		}
-
-		if e.ui.toggle_button(Rect{x, y, bw, h}, '${label} ${key}', e.tool == t, c_select) {
-			e.set_tool(t)
-		}
-		x += bw + 4
-	}
-	if e.ui.toggle_button(Rect{x, y, 70, h}, if e.tool_local { 'Local T' } else { 'Global T' },
-		e.tool_local, c_select)
-	{
-		e.tool_local = !e.tool_local
-	}
-	x += 86
-	e.ui.text_in(Rect{x, r.y, 300, r.h}, e.doc.title(),
-		if e.doc.dirty { c_override } else { c_text }, 0)
-	hint := 'Shift snap · Esc cancel · Ctrl+Z/Y · Ctrl+D dup · F frame'
-	e.ui.ctx.draw_text(int(r.x + r.w - 10), int(r.y + r.h / 2), hint,
-		color:          c_dim
-		size:           12
-		align:          .right
-		vertical_align: .middle
-	)
-}
-
-fn (mut e Editor) draw_status(r Rect) {
-	e.ui.fill(r, c_header)
-	if e.status != '' && time.ticks() - e.status_time < 8000 {
-		e.ui.text_in(r, e.status, if e.status_error { c_error } else { c_ok }, 8)
-	}
-	info := '${e.db.len()} assets · ${e.db.loaded_count()} loaded · zoom ${int(e.zoom * 100)}%'
-	e.ui.ctx.draw_text(int(r.x + r.w - 10), int(r.y + r.h / 2), info,
-		color:          c_dim
-		size:           12
-		align:          .right
-		vertical_align: .middle
-	)
-}

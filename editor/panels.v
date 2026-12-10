@@ -54,10 +54,20 @@ fn (mut e Editor) draw_scene_view(r Rect) {
 	br := view.apply(core.vec2(f32(e.cfg.game_width), f32(e.cfg.game_height)))
 	e.ui.ctx.draw_rect_filled(tl.x, tl.y, br.x - tl.x, br.y - tl.y, gg.Color{40, 40, 50, 255})
 	e.renderer.base_clip = render.Rect{r.x, r.y, r.w, r.h}
-	e.renderer.draw_tree(e.current_root(), view, e.play_camera())
+	if e.play != unsafe { nil } {
+		e.renderer.draw_scene(e.play, view) // with its 2D lights, like the game
+	} else if e.lights_2d {
+		e.renderer.draw_tree_lit(e.doc.scene, view, core.Affine2.identity())
+	} else {
+		e.renderer.draw_tree(e.doc.scene.root, view, core.Affine2.identity())
+	}
 	e.ui.ctx.draw_rect_empty(tl.x, tl.y, br.x - tl.x, br.y - tl.y, gg.Color{200, 200, 210, 120})
 	if e.play == unsafe { nil } {
 		e.draw_camera_frames(e.doc.scene.root, view)
+		sel := if e.doc.has_selection() { e.doc.selected } else { unsafe { &core.Node(nil) } }
+		e.draw_component_gizmos(e.doc.scene.root, view, sel, e.nav_selected())
+	} else {
+		e.draw_component_gizmos(e.play.root, view.mul(e.play_camera()), unsafe { nil }, false)
 	}
 
 	if e.play == unsafe { nil } && e.doc.has_selection() {
@@ -255,7 +265,19 @@ fn (mut e Editor) pick(world core.Vec2) ?&core.Node {
 			shape_hit_node = order[i]
 		}
 	}
-	mut n := found or { shape_hit_node or { return none } }
+	mut n := found or {
+		shape_hit_node or {
+			// nothing drawn there: a node whose center is close (lights, nav agents, empty groups)
+			mut best := Pick3{
+				t: 9
+			}
+			e.pick_center(e.doc.scene.root, e.view_matrix(), e.ui.mouse, mut best)
+			if best.node == unsafe { nil } {
+				return none
+			}
+			best.node
+		}
+	}
 	for n.parent != unsafe { nil } && e.doc.is_prefab_owned(n) {
 		n = n.parent
 	}
@@ -348,6 +370,28 @@ fn (mut e Editor) finish_drag() {
 				return
 			}
 		}
+		.gizmo3 {
+			if e.doc.contains(e.drag_node) && e.ui.mouse_down {
+				if !e.drag_active && e.ui.mouse.distance(e.drag_start) > 2 {
+					e.drag_active = true
+					e.doc.checkpoint() or {}
+				}
+				if e.drag_active {
+					e.apply_gizmo3()
+				}
+				return
+			}
+		}
+		.orbit, .pan3 {
+			if e.drag_camera3() {
+				return
+			}
+		}
+		.split, .color {
+			if e.ui.mouse_down {
+				return
+			}
+		}
 		.hier_node, .asset {
 			if e.ui.mouse_down {
 				if !e.drag_active && e.ui.mouse.distance(e.drag_start) > 4 {
@@ -389,6 +433,10 @@ fn (mut e Editor) drop() {
 		} else {
 			e.doc.scene.root
 		}
+		if e.mode == .d3 {
+			e.add_asset_at(e.drag_asset, mut parent, none, e.ground_point(e.ui.mouse))
+			return
+		}
 		e.add_asset_to_scene(e.drag_asset, mut parent, e.screen_to_world(e.ui.mouse))
 	} else if t := target {
 		mut parent := t.parent
@@ -427,37 +475,66 @@ struct DropTarget {
 	index  int
 }
 
+fn (mut e Editor) panel_header(r Rect, title string) {
+	e.ui.fill(r, c_header)
+	e.ui.ctx.draw_line(r.x, r.y + r.h - 1, r.x + r.w, r.y + r.h - 1, c_border)
+	e.ui.ctx.draw_text(int(r.x + 10), int(r.y + r.h / 2), title,
+		color:          c_text
+		size:           13
+		vertical_align: .middle
+	)
+}
+
+// search_field: a one-line filter box; returns the filter as typed so far (the list follows while typing).
+fn (mut e Editor) search_field(id string, r Rect, value string, placeholder string) string {
+	focused := e.ui.focus == id
+	live := if focused { e.ui.buf.string() } else { value }
+	shown := if live == '' && !focused { placeholder } else { live }
+	if e.ui.draw_field(id, Rect{r.x, r.y, r.w - if live != '' { f32(24) } else { f32(0) }, r.h}, shown,
+		if live == '' { c_dim } else { c_text }, true)
+	{
+		e.commit_edit()
+		e.ui.focus_field(id, r, value, EditTarget{
+			kind:  .search
+			field: id
+		})
+	}
+	if live != '' {
+		xr := Rect{r.x + r.w - 22, r.y, 22, r.h}
+		if e.ui.button(xr, 'x', true) {
+			if focused {
+				e.ui.unfocus()
+			}
+			e.set_search(id, '')
+			return ''
+		}
+	}
+	return live
+}
+
+fn (mut e Editor) set_search(id string, text string) {
+	match id {
+		'hier_search' { e.hier_filter = text }
+		'asset_search' { e.asset_filter = text }
+		else {}
+	}
+}
+
 fn (mut e Editor) draw_hierarchy(r Rect) {
 	playing := e.play != unsafe { nil }
 	e.ui.fill(r, c_panel)
+	e.ui.ctx.draw_line(r.x + r.w - 1, r.y, r.x + r.w - 1, r.y + r.h, c_border)
 	head := Rect{r.x, r.y, r.w, 26}
-	e.ui.fill(head, c_header)
-	e.ui.text_in(head, if playing { 'Hierarchy (playing)' } else { 'Hierarchy' }, c_text, 8)
-
-	// action buttons
-	sel := !playing && e.doc.has_selection()
-	bw := (r.w - 16 - 4 * 3) / 5
-	by := r.y + 30
-	mut bx := r.x + 8
-	if e.ui.button(Rect{bx, by, bw, 22}, '+ Node', !playing) {
-		e.open_modal(.new_node, 'Node')
+	e.panel_header(head, if playing { 'Hierarchy — playing' } else { 'Hierarchy' })
+	if !playing {
+		cb := Rect{r.x + r.w - 76, r.y + 3, 70, 20}
+		if e.ui.button(cb, '+ Create', true) {
+			e.open_create_menu(core.vec2(cb.x, cb.y + cb.h + 2), e.create_parent())
+		}
 	}
-	bx += bw + 3
-	if e.ui.button(Rect{bx, by, bw, 22}, 'Duplicate', sel) {
-		e.duplicate_selected()
-	}
-	bx += bw + 3
-	if e.ui.button(Rect{bx, by, bw, 22}, 'Delete', sel) {
-		e.delete_selected()
-	}
-	bx += bw + 3
-	if e.ui.button(Rect{bx, by, bw, 22}, 'Up', sel) {
-		e.move_selected(-1)
-	}
-	bx += bw + 3
-	if e.ui.button(Rect{bx, by, bw, 22}, 'Down', sel) {
-		e.move_selected(1)
-	}
+	by := r.y + 32
+	filter := e.search_field('hier_search', Rect{r.x + 6, by, r.w - 12, 22}, e.hier_filter,
+		'Search nodes…').to_lower()
 
 	list := Rect{r.x, by + 28, r.w, r.h - (by + 28 - r.y)}
 	e.ui.set_clip(list)
@@ -465,7 +542,7 @@ fn (mut e Editor) draw_hierarchy(r Rect) {
 		e.hier_scroll = clampf(e.hier_scroll - e.ui.scroll * 30, 0, 1e9)
 	}
 	mut rows := []HierRow{}
-	y := e.layout_rows(e.current_root(), 0, list, list.y + 2 - e.hier_scroll, mut rows)
+	y := e.layout_rows(e.current_root(), 0, list, list.y + 2 - e.hier_scroll, filter, mut rows)
 	e.hier_rows = rows
 	e.hier_list = list
 	if e.drag_active && e.drag in [.hier_node, .asset] {
@@ -478,15 +555,18 @@ fn (mut e Editor) draw_hierarchy(r Rect) {
 
 	selected := if playing { e.play_selected } else { e.doc.selected }
 	for row in rows {
-		n := row.node
+		mut n := row.node
 		rr := row.rect
+		if rr.y + rr.h < list.y || rr.y > list.y + list.h {
+			continue
+		}
 		if voidptr(n) == voidptr(selected) {
 			e.ui.fill(rr, c_select)
 		} else if e.ui.hover(rr) {
 			e.ui.fill(rr, gg.Color{60, 60, 68, 255})
 		}
 		tx := rr.x + 6 + f32(row.depth) * 14
-		if n.children.len > 0 {
+		if n.children.len > 0 && filter == '' {
 			open := !e.collapsed[e.row_key(n)]
 			e.ui.triangle(tx, rr.y + 7, open, c_dim)
 			if e.ui.click(Rect{tx - 3, rr.y, 16, rr.h}) {
@@ -494,7 +574,16 @@ fn (mut e Editor) draw_hierarchy(r Rect) {
 				continue
 			}
 		}
-		color := if !n.active {
+		// active toggle (right edge)
+		cbx := Rect{rr.x + rr.w - 22, rr.y, 18, rr.h}
+		if e.ui.checkbox(cbx, n.active, !playing && voidptr(n) != voidptr(e.doc.scene.root)) {
+			toggled := !n.active
+			e.doc.set_node_prop(mut n, 'active', serialize.Value(toggled), true) or {
+				e.report(err)
+			}
+			continue
+		}
+		color := if !n.is_active_in_hierarchy() {
 			c_dim
 		} else if !playing && e.doc.is_instance_root(n) {
 			c_prefab
@@ -503,14 +592,34 @@ fn (mut e Editor) draw_hierarchy(r Rect) {
 		} else {
 			c_text
 		}
+		name_w := e.ui.text_width(n.name)
 		e.ui.text_in(Rect{tx + 12, rr.y, rr.w, rr.h}, n.name, color, 0)
+		tag := node_tag(n)
+		if tag != '' && tx + 12 + name_w + 8 + e.ui.text_width(tag) < rr.x + rr.w - 28 {
+			e.ui.ctx.draw_text(int(rr.x + rr.w - 28), int(rr.y + rr.h / 2), tag,
+				color:          tag_color(tag)
+				size:           11
+				align:          .right
+				vertical_align: .middle
+			)
+		}
+		if !playing && e.ui.right_pressed && e.ui.hover(rr) && !e.ui.consumed {
+			e.ui.consumed = true
+			e.doc.select(n)
+			e.open_node_menu(e.ui.mouse, n)
+			continue
+		}
 		if e.ui.click(rr) {
 			if playing {
 				e.play_selected = n
 			} else {
 				e.doc.select(n)
 				if e.ui.double {
-					e.frame_selected()
+					if e.mode == .d3 {
+						e.frame_selected3()
+					} else {
+						e.frame_selected()
+					}
 				} else if voidptr(n) != voidptr(e.doc.scene.root) {
 					e.drag = .hier_node
 					e.drag_node = n
@@ -520,28 +629,78 @@ fn (mut e Editor) draw_hierarchy(r Rect) {
 			}
 		}
 	}
-	// click on empty space: deselect
+	// click on empty space: deselect; right click: create
+	if !playing && e.ui.right_pressed && e.ui.hover(list) && !e.ui.consumed {
+		e.ui.consumed = true
+		e.open_create_menu(e.ui.mouse, e.doc.scene.root)
+	}
 	if e.ui.click(list) && !playing {
 		e.doc.selected = unsafe { nil }
 	}
 	e.ui.reset_clip()
 }
 
+// node_tag: a short word for what the node is, shown at the right of its Hierarchy row.
+fn node_tag(n &core.Node) string {
+	if n.prefab_id != '' {
+		return 'prefab'
+	}
+	for c in n.components {
+		name := core.short_type_name(c.type_name())
+		if name in ['Transform3D', 'UITransform'] {
+			continue
+		}
+		return name.replace('Renderer3D', '3D').replace('System', '')
+	}
+	if n.components.len > 0 {
+		return core.short_type_name(n.components[0].type_name()).replace('Transform', '')
+	}
+	return ''
+}
+
+fn tag_color(tag string) gg.Color {
+	return if tag == 'prefab' {
+		c_prefab
+	} else if tag.ends_with('3D') || tag == 'Model3D' {
+		gg.Color{120, 170, 240, 200}
+	} else if tag.contains('Light') || tag == 'Lighting' {
+		gg.Color{230, 200, 110, 200}
+	} else {
+		gg.Color{140, 140, 150, 200}
+	}
+}
+
 fn (e &Editor) row_key(n &core.Node) string {
 	return if e.play != unsafe { nil } { 'play:' + n.path() } else { e.doc.rel_path(n) }
 }
 
-fn (e &Editor) layout_rows(n &core.Node, depth int, list Rect, y0 f32, mut rows []HierRow) f32 {
+// subtree_matches: the node or one of its descendants has `filter` in its name.
+fn subtree_matches(n &core.Node, filter string) bool {
+	if n.name.to_lower().contains(filter) {
+		return true
+	}
+	for c in n.children {
+		if subtree_matches(c, filter) {
+			return true
+		}
+	}
+	return false
+}
+
+fn (e &Editor) layout_rows(n &core.Node, depth int, list Rect, y0 f32, filter string, mut rows []HierRow) f32 {
 	if n.destroyed {
+		return y0
+	}
+	if filter != '' && n.parent != unsafe { nil } && !subtree_matches(n, filter) {
 		return y0
 	}
 	rows << HierRow{n, depth, Rect{list.x, y0, list.w, row_h}}
 	mut y := y0 + row_h
-	if e.collapsed[e.row_key(n)] {
+	if filter == '' && e.collapsed[e.row_key(n)] {
 		return y
 	}
 	for c in n.children {
-		y = e.layout_rows(c, depth + 1, list, y, mut rows)
+		y = e.layout_rows(c, depth + 1, list, y, filter, mut rows)
 	}
 	return y
 }
@@ -588,26 +747,39 @@ fn (mut e Editor) update_drop_indicator() {
 
 // ---------- Assets ----------
 
+fn asset_tag(kind assets.AssetKind) (string, gg.Color) {
+	return match kind {
+		.scene { 'scene', c_prefab }
+		.texture { 'image', c_ok }
+		.audio { 'audio', c_override }
+		.text { 'text', c_dim }
+		.font { 'font', c_text }
+		.shader { 'glsl', c_slice }
+		.model { '3d', gg.Color{120, 170, 240, 255} }
+		.unknown { '?', c_dim }
+	}
+}
+
 fn (mut e Editor) draw_assets(r Rect) {
 	e.ui.fill(r, c_panel)
-	e.ui.ctx.draw_line(r.x, r.y, r.x + r.w, r.y, c_border)
+	e.ui.ctx.draw_line(r.x + r.w - 1, r.y, r.x + r.w - 1, r.y + r.h, c_border)
 	head := Rect{r.x, r.y, r.w, 26}
-	e.ui.fill(head, c_header)
-	e.ui.text_in(head, 'Assets', c_text, 8)
+	e.panel_header(head, 'Assets')
 
 	editing := e.play == unsafe { nil }
 	sel := e.db.entry(e.selected_asset) or { unsafe { nil } }
 	can_open := sel != unsafe { nil } && sel.kind == .scene
-	can_add := sel != unsafe { nil } && sel.kind in [.scene, .texture]
-	by := r.y + 30
-	bw := (r.w - 19) / 2
-	if e.ui.button(Rect{r.x + 8, by, bw, 22}, 'Open', editing && can_open) {
+	can_add := sel != unsafe { nil } && sel.kind in [.scene, .texture, .model]
+	if e.ui.button(Rect{r.x + r.w - 104, r.y + 3, 48, 20}, 'Open', editing && can_open) {
 		e.request(.open_asset, e.selected_asset)
 	}
-	if e.ui.button(Rect{r.x + 11 + bw, by, bw, 22}, 'Add to scene', editing && can_add) {
-		mut parent := if e.doc.has_selection() { e.doc.selected } else { e.doc.scene.root }
+	if e.ui.button(Rect{r.x + r.w - 54, r.y + 3, 48, 20}, 'Add', editing && can_add) {
+		mut parent := e.create_parent()
 		e.add_asset_to_scene(e.selected_asset, mut parent, none)
 	}
+	by := r.y + 32
+	filter := e.search_field('asset_search', Rect{r.x + 6, by, r.w - 12, 22}, e.asset_filter,
+		'Search assets…').to_lower()
 
 	list := Rect{r.x, by + 28, r.w, r.h - (by + 28 - r.y)}
 	e.ui.set_clip(list)
@@ -616,6 +788,9 @@ fn (mut e Editor) draw_assets(r Rect) {
 	}
 	mut y := list.y + 2 - e.asset_scroll
 	for a in e.db.all() {
+		if filter != '' && !a.path.to_lower().contains(filter) {
+			continue
+		}
 		rr := Rect{list.x, y, list.w, row_h}
 		y += row_h
 		if rr.y + rr.h < list.y || rr.y > list.y + list.h {
@@ -627,29 +802,34 @@ fn (mut e Editor) draw_assets(r Rect) {
 		} else if e.ui.hover(rr) {
 			e.ui.fill(rr, gg.Color{60, 60, 68, 255})
 		}
-		tag, tag_color := match a.kind {
-			.scene { 'scene', c_prefab }
-			.texture { 'image', c_ok }
-			.audio { 'audio', c_override }
-			.text { 'text', c_dim }
-			.font { 'font', c_text }
-			.shader { 'glsl', c_slice }
-			.model { '3d', c_ok }
-			.unknown { '?', c_dim }
-		}
-
-		e.ui.text_in(Rect{rr.x + 8, rr.y, 40, rr.h}, tag, tag_color, 0)
+		tag, tag_col := asset_tag(a.kind)
+		tr := Rect{rr.x + 6, rr.y + 3, 40, rr.h - 6}
+		e.ui.fill(tr, gg.Color{tag_col.r / 4, tag_col.g / 4, tag_col.b / 4, 255})
+		e.ui.text_center(tr, tag, tag_col)
 		is_open := a.id == e.doc.asset_id
-		e.ui.text_in(Rect{rr.x + 50, rr.y, rr.w - 50, rr.h}, a.path, if is_open {
+		file := a.path.all_after_last('/')
+		folder := if a.path.contains('/') { a.path.all_before_last('/') } else { '' }
+		e.ui.text_in(Rect{rr.x + 52, rr.y, rr.w - 52, rr.h}, file, if is_open {
 			c_override
 		} else {
 			c_text
 		}, 0)
+		if folder != '' {
+			fx := rr.x + 52 + e.ui.text_width(file) + 8
+			e.ui.ctx.draw_text(int(fx), int(rr.y + rr.h / 2), folder,
+				color:          c_dim
+				size:           11
+				vertical_align: .middle
+			)
+		}
 		if e.ui.click(rr) {
 			e.selected_asset = a.id
 			if e.ui.double && a.kind == .scene && editing {
 				e.request(.open_asset, a.id)
-			} else if editing && a.kind in [.scene, .texture] {
+			} else if e.ui.double && a.kind in [.texture, .model] && editing {
+				mut parent := e.create_parent()
+				e.add_asset_to_scene(a.id, mut parent, none)
+			} else if editing && a.kind in [.scene, .texture, .model] {
 				e.drag = .asset
 				e.drag_asset = a.id
 				e.drag_start = e.ui.mouse
@@ -671,8 +851,7 @@ fn (mut e Editor) draw_inspector(r Rect) {
 	e.ui.fill(r, c_panel)
 	e.ui.ctx.draw_line(r.x, r.y, r.x, r.y + r.h, c_border)
 	head := Rect{r.x, r.y, r.w, 26}
-	e.ui.fill(head, c_header)
-	e.ui.text_in(head, 'Inspector', c_text, 8)
+	e.panel_header(head, 'Inspector')
 
 	body := Rect{r.x, r.y + 26, r.w, r.h - 26}
 	e.ui.set_clip(body)
@@ -686,18 +865,28 @@ fn (mut e Editor) draw_inspector(r Rect) {
 	playing := e.play != unsafe { nil }
 	mut n := if playing { e.play_selected } else { e.doc.selected }
 	if n == unsafe { nil } || n.destroyed || (!playing && !e.doc.contains(n)) {
-		e.ui.text(x, y, 'Select a node in the Hierarchy or Scene.', c_dim)
-		y += 24
-		e.ui.text(x, y, 'Drag assets into Scene/Hierarchy to add them.', c_dim)
-		y += 24
-		e.ui.text(x, y, 'Right/middle mouse: pan view · wheel: zoom', c_dim)
-		y += 20
-		e.ui.text(x, y, 'W move · E rotate · R scale · Y anchor · U size · T local/global',
-			c_dim)
-		y += 20
-		e.ui.text(x, y, 'Shift while dragging: snap · Esc: cancel the drag', c_dim)
-		y += 20
-		e.ui.text(x, y, 'TileMap: B paint · X erase · G fill · I pick', c_dim)
+		lines := if e.mode == .d3 {
+			['Select a node in the Hierarchy or the 3D view.', '',
+				'Right drag: orbit · middle drag: pan · wheel: zoom',
+				'Right button held + W A S D Q E: fly', 'F: frame the selection',
+				'Click X / Y / Z (top right): look along an axis', '',
+				'W move · E rotate · R scale · T local / global',
+				'Shift while dragging: snap · Esc: cancel', '',
+				'+ Create (toolbar / Hierarchy): cubes, lights, cameras…',
+				'Drag a 3D model or an image from Assets into the view.']
+		} else {
+			['Select a node in the Hierarchy or the scene.', '',
+				'Right / middle drag: pan · wheel: zoom · F: frame',
+				'W move · E rotate · R scale · Y anchor · U size',
+				'T local / global · Shift: snap · Esc: cancel', '',
+				'TileMap: B paint · X erase · G fill · I pick', '',
+				'+ Create (toolbar / Hierarchy): sprites, UI, lights…',
+				'Right click a node in the Hierarchy for more.']
+		}
+		for l in lines {
+			e.ui.text(x, y, l, c_dim)
+			y += if l == '' { f32(8) } else { f32(20) }
+		}
 		e.ui.reset_clip()
 		return
 	}
@@ -754,34 +943,19 @@ fn (mut e Editor) draw_inspector(r Rect) {
 		}
 	}
 
-	// ---- Transform ----
-	y = e.section(Rect{x - 10, y, w + 20, row_h}, 'Transform', '', false)
-	y = e.vec2_row(x, y, w, id, n, -1, 'position', serialize.vec2_value(n.position), ro)
-	y = e.number_row(x, y, w, id, n, -1, 'rotation', serialize.Value(f64(n.rotation)), ro)
-	y = e.vec2_row(x, y, w, id, n, -1, 'scale', serialize.vec2_value(n.scale), ro)
-	y = e.number_row(x, y, w, id, n, -1, 'z_index', serialize.Value(f64(n.z_index)), ro)
-	e.prop_label(x, y, 'y_sort', e.is_overridden(n, -1, 'y_sort', ro))
-	if e.ui.checkbox(Rect{x + label_w, y, 40, row_h}, n.y_sort, !ro) {
-		toggled := !n.y_sort
-		e.doc.set_node_prop(mut n, 'y_sort', serialize.Value(toggled), true) or { e.report(err) }
+	// ---- Transform (2D; folded on 3D nodes, whose Transform3D is what matters) ----
+	is_3d := is_3d_node(n)
+	tkey := if is_3d { 'Transform:3d' } else { 'Transform' }
+	t_open := if is_3d { e.insp_closed[tkey] } else { !e.insp_closed[tkey] }
+	mut hy := y
+	y = e.section(Rect{x - 10, y, w + 20, row_h}, if is_3d { 'Node 2D' } else { 'Transform' },
+		'', false, t_open)
+	if e.ui.click(Rect{x - 10, hy, w + 20, row_h}) {
+		e.insp_closed[tkey] = !e.insp_closed[tkey]
 	}
-	y += row_h + 3
-	e.prop_label(x, y, 'unscaled_time', e.is_overridden(n, -1, 'unscaled_time', ro))
-	if e.ui.checkbox(Rect{x + label_w, y, 40, row_h}, n.unscaled_time, !ro) {
-		toggled := !n.unscaled_time
-		e.doc.set_node_prop(mut n, 'unscaled_time', serialize.Value(toggled), true) or {
-			e.report(err)
-		}
+	if t_open {
+		y = e.node_transform_rows(x, y, w, id, mut n, ro)
 	}
-	y += row_h + 3
-	e.prop_label(x, y, 'persistent', e.is_overridden(n, -1, 'persistent', ro))
-	if e.ui.checkbox(Rect{x + label_w, y, 40, row_h}, n.persistent, !ro) {
-		toggled := !n.persistent
-		e.doc.set_node_prop(mut n, 'persistent', serialize.Value(toggled), true) or {
-			e.report(err)
-		}
-	}
-	y += row_h + 3
 	y += 6
 
 	// ---- Component ----
@@ -789,7 +963,7 @@ fn (mut e Editor) draw_inspector(r Rect) {
 		c := n.components[ci]
 		tname := core.short_type_name(c.type_name())
 		t := e.registry.get(tname) or {
-			y = e.section(Rect{x - 10, y, w + 20, row_h}, tname, '', false)
+			y = e.section(Rect{x - 10, y, w + 20, row_h}, tname, '', false, true)
 			e.ui.text_in(Rect{x, y, w, row_h}, 'not registered with the Registry', c_error, 0)
 			y += row_h + 6
 			continue
@@ -798,11 +972,19 @@ fn (mut e Editor) draw_inspector(r Rect) {
 		added := !ro && !in_prefab && e.doc.reference_of(n) != none
 		title := if added { '${tname}  (+ override)' } else { tname }
 		removable := !ro && !in_prefab
-		hy := y
-		y = e.section(Rect{x - 10, y, w + 20, row_h}, title, 'x', removable)
+		open := !e.insp_closed[tname]
+		hy = y
+		y = e.section(Rect{x - 10, y, w + 20, row_h}, title, 'x', removable, open)
 		if removable && e.ui.click(Rect{x + w - 14, hy, 24, row_h}) {
 			e.doc.remove_component(mut n, ci) or { e.report(err) }
 			break
+		}
+		if e.ui.click(Rect{x - 10, hy, w + 20, row_h}) {
+			e.insp_closed[tname] = open
+		}
+		if !open {
+			y += 2
+			continue
 		}
 		values := t.dump(c)
 		for f in t.fields {
@@ -820,12 +1002,15 @@ fn (mut e Editor) draw_inspector(r Rect) {
 	}
 
 	if !ro {
-		br := Rect{x, y + 4, w, row_h + 2}
-		if e.ui.button(br, '+ Add component', true) {
-			e.add_menu_open = !e.add_menu_open
-			e.add_menu_at = core.vec2(br.x, br.y + br.h)
+		br := Rect{x + 30, y + 6, w - 60, row_h + 4}
+		if e.ui.button(br, 'Add component', true) {
+			if e.menu.open && e.add_menu_open {
+				e.close_menu()
+			} else {
+				e.open_component_menu(core.vec2(br.x, br.y + br.h + 2), n)
+			}
 		}
-		y += row_h + 12
+		y += row_h + 16
 	}
 	content_h := y + e.insp_scroll - body.y
 	if content_h < body.h {
@@ -834,10 +1019,12 @@ fn (mut e Editor) draw_inspector(r Rect) {
 	e.ui.reset_clip()
 }
 
-// section draws a group's header bar and returns the next y.
-fn (mut e Editor) section(r Rect, title string, action string, action_enabled bool) f32 {
-	e.ui.fill(r, c_header)
-	e.ui.text_in(r, title, if title.contains('override') { c_override } else { c_text }, 10)
+// section draws a group's header bar (with a fold arrow) and returns the next y.
+fn (mut e Editor) section(r Rect, title string, action string, action_enabled bool, open bool) f32 {
+	e.ui.fill(r, if e.ui.hover(r) { gg.Color{70, 70, 80, 255} } else { c_header })
+	e.ui.ctx.draw_line(r.x, r.y, r.x + r.w, r.y, c_border)
+	e.ui.triangle(r.x + 8, r.y + 7, open, c_dim)
+	e.ui.text_in(r, title, if title.contains('override') { c_override } else { c_text }, 22)
 	if action != '' && action_enabled {
 		ar := Rect{r.x + r.w - 24, r.y, 24, r.h}
 		e.ui.text_center(ar, action, if e.ui.hover(ar) { c_error } else { c_dim })
@@ -890,6 +1077,20 @@ fn (mut e Editor) vec2_row(x f32, y f32, w f32, id string, n &core.Node, comp in
 		axis, axis_color := if i == 0 { 'x', c_axis_x } else { 'y', c_axis_y }
 		e.number_input(fid, fr, axis, axis_color, parts[i].as_f64() or { 0.0 }, shown, target_for(n,
 			comp, field, i, .number), ro)
+	}
+	return y + row_h + 3
+}
+
+fn (mut e Editor) vec3_row(x f32, y f32, w f32, id string, n &core.Node, comp int, field string, v serialize.Value, ro bool) f32 {
+	e.prop_label(x, y, field, e.is_overridden(n, comp, field, ro))
+	parts := v as []serialize.Value
+	fw := (w - label_w - 6) / 3
+	for i in 0 .. 3 {
+		fr := Rect{x + label_w + f32(i) * (fw + 3), y, fw, row_h}
+		fid := '${id}/${comp}/${field}/${i}'
+		shown := fmt_f(f32(parts[i].as_f64() or { 0.0 }))
+		e.number_input(fid, fr, ['x', 'y', 'z'][i], axis_color(i), parts[i].as_f64() or { 0.0 },
+			shown, target_for(n, comp, field, i, .number), ro)
 	}
 	return y + row_h + 3
 }
@@ -989,15 +1190,26 @@ fn (mut e Editor) field_row(x f32, y f32, w f32, id string, n &core.Node, comp i
 			if v.len == 2 {
 				return e.vec2_row(x, y, w, id, n, comp, f.name, v, ro)
 			}
+			if v.len == 3 {
+				return e.vec3_row(x, y, w, id, n, comp, f.name, v, ro)
+			}
 			e.prop_label(x, y, f.name, e.is_overridden(n, comp, f.name, ro))
 			fid := '${id}/${comp}/${f.name}'
 			shown := serialize.Value(v).to_text()
 			mut fw := w - label_w
 			if v.len == 4 {
-				// color preview swatch
+				// color swatch: click for the color picker
 				nums := serialize.Value(v).as_number_list() or { [0.0, 0, 0, 0] }
-				e.ui.color_swatch(Rect{x + w - 30, y + 2, 30, row_h - 4}, gg.Color{u8(nums[0]), u8(nums[1]), u8(nums[2]), u8(nums[3])})
-				fw -= 34
+				sw := Rect{x + w - 34, y + 1, 34, row_h - 2}
+				gc := gg.Color{u8(nums[0]), u8(nums[1]), u8(nums[2]), u8(nums[3])}
+				e.ui.color_swatch(sw, gc)
+				if !ro && e.ui.hover(sw) {
+					e.ui.outline(sw, c_accent)
+				}
+				if !ro && e.ui.click(sw) {
+					e.open_color_picker(sw, n, comp, f.name, core.rgba(gc.r, gc.g, gc.b, gc.a))
+				}
+				fw -= 38
 			}
 			if e.ui.draw_field(fid, Rect{x + label_w, y, fw, row_h}, shown, c_text, !ro) {
 				e.begin_edit(fid, shown, target_for(n, comp, f.name, -1, .raw))
@@ -1166,58 +1378,6 @@ fn (mut e Editor) draw_dropdown() {
 	e.ui.layer = 0
 }
 
-// ---------- Add component menu ----------
-
-fn (mut e Editor) draw_add_component_menu() {
-	if !e.add_menu_open || e.play != unsafe { nil } || !e.doc.has_selection() || e.modal != .none {
-		e.add_menu_open = false
-		return
-	}
-	mut n := e.doc.selected
-	mut names := []string{}
-	for name in e.registry.names() {
-		if _ := n.component_by_type_name(name) {
-			continue
-		}
-		names << name
-	}
-	w := f32(220)
-	h := f32(names.len) * row_h + 8
-	mut x := e.add_menu_at.x
-	if x + w > e.ui.win_w {
-		x = e.ui.win_w - w - 4
-	}
-	mut y := e.add_menu_at.y
-	if y + h > e.ui.win_h {
-		y = e.add_menu_at.y - h - row_h - 2
-	}
-	r := Rect{x, y, w, if names.len == 0 { row_h + 8 } else { h }}
-	e.ui.overlay_next = r
-	e.ui.layer = 1
-	e.ui.reset_clip()
-	e.ui.fill(r, c_header)
-	e.ui.outline(r, c_accent)
-	if names.len == 0 {
-		e.ui.text_in(Rect{r.x, r.y + 4, r.w, row_h}, 'all components already added', c_dim, 10)
-	}
-	for i, name in names {
-		rr := Rect{r.x + 4, r.y + 4 + f32(i) * row_h, r.w - 8, row_h}
-		if e.ui.hover(rr) {
-			e.ui.fill(rr, c_select)
-		}
-		e.ui.text_in(rr, name, c_text, 8)
-		if e.ui.click(rr) {
-			e.doc.add_component(mut n, name) or { e.report(err) }
-			e.add_menu_open = false
-		}
-	}
-	// click outside: close the menu (the "+ Add component" button handles its own toggle)
-	if e.ui.pressed && !e.ui.consumed && !r.has(e.ui.mouse) {
-		e.add_menu_open = false
-	}
-	e.ui.layer = 0
-}
-
 fn clampf(v f32, lo f32, hi f32) f32 {
 	return if v < lo {
 		lo
@@ -1226,4 +1386,36 @@ fn clampf(v f32, lo f32, hi f32) f32 {
 	} else {
 		v
 	}
+}
+
+// node_transform_rows: the node's 2D transform and flags.
+fn (mut e Editor) node_transform_rows(x f32, y0 f32, w f32, id string, mut n core.Node, ro bool) f32 {
+	mut y := y0
+	y = e.vec2_row(x, y, w, id, n, -1, 'position', serialize.vec2_value(n.position), ro)
+	y = e.number_row(x, y, w, id, n, -1, 'rotation', serialize.Value(f64(n.rotation)), ro)
+	y = e.vec2_row(x, y, w, id, n, -1, 'scale', serialize.vec2_value(n.scale), ro)
+	y = e.number_row(x, y, w, id, n, -1, 'z_index', serialize.Value(f64(n.z_index)), ro)
+	e.prop_label(x, y, 'y_sort', e.is_overridden(n, -1, 'y_sort', ro))
+	if e.ui.checkbox(Rect{x + label_w, y, 40, row_h}, n.y_sort, !ro) {
+		toggled := !n.y_sort
+		e.doc.set_node_prop(mut n, 'y_sort', serialize.Value(toggled), true) or { e.report(err) }
+	}
+	y += row_h + 3
+	e.prop_label(x, y, 'unscaled_time', e.is_overridden(n, -1, 'unscaled_time', ro))
+	if e.ui.checkbox(Rect{x + label_w, y, 40, row_h}, n.unscaled_time, !ro) {
+		toggled := !n.unscaled_time
+		e.doc.set_node_prop(mut n, 'unscaled_time', serialize.Value(toggled), true) or {
+			e.report(err)
+		}
+	}
+	y += row_h + 3
+	e.prop_label(x, y, 'persistent', e.is_overridden(n, -1, 'persistent', ro))
+	if e.ui.checkbox(Rect{x + label_w, y, 40, row_h}, n.persistent, !ro) {
+		toggled := !n.persistent
+		e.doc.set_node_prop(mut n, 'persistent', serialize.Value(toggled), true) or {
+			e.report(err)
+		}
+	}
+	y += row_h + 3
+	return y
 }

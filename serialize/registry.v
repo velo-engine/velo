@@ -52,7 +52,10 @@ fn create_component[T]() core.IComponent {
 
 fn apply_component[T](mut c core.IComponent, props map[string]Value) ! {
 	if mut c is T {
-		set_fields[T](mut *c, props)!
+		// write through the pointer the interface holds: `mut *c` alone can apply to a temporary copy
+		// (struct fields such as Vec2/Vec3 were then lost)
+		mut obj := unsafe { &T(c) }
+		set_fields[T](mut obj, props)!
 		return
 	}
 	return error('component is not of type ${T.name}')

@@ -31,6 +31,7 @@ mut:
 	// Set by draw_scene for the frame: the scene whose lights apply_lighting draws before the first Canvas node.
 	light_scene  &core.Scene = unsafe { nil }
 	light_window core.Affine2
+	light_camera core.Affine2 // world -> game screen for placing the lights (the scene's camera)
 	shaders      map[string]GpuShader // shader asset ID -> pipeline
 	draw_list    &DrawList = unsafe { nil } // draw_tree's, kept between frames so drawing does not allocate it
 	batch        SpriteBatch // the open run of plain sprites (see batch.v)
@@ -75,7 +76,8 @@ pub fn (mut r Renderer) draw_scene(scene &core.Scene, window core.Affine2) {
 		r.light_scene = scene
 	}
 	r.light_window = window
-	r.draw_tree(scene.root, window, scene.view_matrix())
+	r.light_camera = scene.view_matrix()
+	r.draw_tree(scene.root, window, r.light_camera)
 	ins := scene.safe_insets
 	if r.debug && !ins.is_zero() {
 		o := scene.view_origin
@@ -130,6 +132,18 @@ pub fn (mut r Renderer) draw_tree(root &core.Node, view core.Affine2, camera cor
 	r.set_scissor(base)
 	r.draw_list = list
 	r.check_sgl_overflow()
+}
+
+// draw_tree_lit: draw_tree with the scene's 2D lights (core.Lighting + Light2D) applied, the lights placed through
+// `camera` like the nodes (the editor's scene view, which shows the world without the game camera).
+pub fn (mut r Renderer) draw_tree_lit(scene &core.Scene, view core.Affine2, camera core.Affine2) {
+	r.light_scene = unsafe { nil }
+	if _ := scene.lighting() {
+		r.light_scene = unsafe { scene }
+	}
+	r.light_window = view
+	r.light_camera = camera
+	r.draw_tree(scene.root, view, camera)
 }
 
 // draw_order: the visible nodes of the tree in the order they are drawn (last = on top), e.g. for picking.

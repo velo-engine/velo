@@ -23,6 +23,35 @@ pub fn (t &Transform3D) quat() core.Quat {
 		0, 1), t.rotation.z))
 }
 
+// set_quat sets `rotation` from a quaternion (the inverse of quat).
+pub fn (mut t Transform3D) set_quat(q core.Quat) {
+	t.rotation = euler_from_quat(q)
+}
+
+// euler_from_quat: the Transform3D euler angles (degrees; z, then x, then y) of a rotation.
+pub fn euler_from_quat(q core.Quat) core.Vec3 {
+	m := core.Mat4.rotation(q.normalized()).m
+	sx := math.clamp(f64(-m[9]), -1.0, 1.0)
+	x := math.asin(sx)
+	mut y := 0.0
+	mut z := 0.0
+	if math.abs(sx) < 0.99999 {
+		y = math.atan2(m[8], m[10])
+		z = math.atan2(m[1], m[5])
+	} else {
+		// looking straight up or down: the turn around y and z is the same, keep it in y
+		y = math.atan2(-m[2], m[0])
+	}
+	k := 180.0 / math.pi
+	return core.vec3(f32(clean_angle(x * k)), f32(clean_angle(y * k)), f32(clean_angle(z * k)))
+}
+
+// clean_angle rounds away float noise (89.99999 -> 90, -0.0 -> 0) so edited values stay readable.
+fn clean_angle(d f64) f64 {
+	r := math.round(d * 10000) / 10000
+	return if r == 0 { 0 } else { r }
+}
+
 pub fn (t &Transform3D) local_matrix() core.Mat4 {
 	return core.Mat4.trs(t.position, t.quat(), t.scale)
 }

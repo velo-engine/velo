@@ -54,10 +54,41 @@ pub fn new_renderer(db &assets.AssetDatabase) &Renderer3D {
 	}
 }
 
+// ViewOptions — where and how draw_view renders: a viewport inside the framebuffer and, for tools such as the
+// editor's scene view, a camera of its own and a ground grid.
+pub struct ViewOptions {
+pub:
+	// Viewport in framebuffer pixels, origin top-left.
+	x      int
+	y      int
+	width  int
+	height int
+	// Framebuffer size, restored as the viewport afterwards (0 = width/height).
+	fb_width  int
+	fb_height int
+	// Render through this camera instead of the scene's first active Camera3D. Its view, projection and eye must
+	// already be set (compute is not called).
+	camera &Camera3D = unsafe { nil }
+	// A ground grid on y = 0 with the x (red) and z (blue) axes, every `grid_step` world units.
+	grid      bool
+	grid_step f32 = 1
+}
+
 // draw renders the scene's 3D world into the current pass, `width` x `height` pixels.
 pub fn (mut r Renderer3D) draw(scene &core.Scene, width int, height int) {
+	r.draw_view(scene, ViewOptions{
+		width:  width
+		height: height
+	})
+}
+
+// draw_view renders the scene's 3D world into a viewport of the current pass (see ViewOptions).
+pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 	r.draw_calls = 0
 	r.triangles = 0
+	width, height := opts.width, opts.height
+	fb_w := if opts.fb_width > 0 { opts.fb_width } else { width }
+	fb_h := if opts.fb_height > 0 { opts.fb_height } else { height }
 	if scene == unsafe { nil } || width <= 0 || height <= 0 {
 		return
 	}
@@ -70,6 +101,9 @@ pub fn (mut r Renderer3D) draw(scene &core.Scene, width int, height int) {
 	}
 	r.collect(scene.root, mut fr)
 	env, sun, has_sun, points := fr.env, fr.sun, fr.has_sun, fr.points
+	if opts.camera != unsafe { nil } {
+		r.cam = opts.camera
+	}
 	if r.cam == unsafe { nil } {
 		return
 	}
@@ -78,7 +112,9 @@ pub fn (mut r Renderer3D) draw(scene &core.Scene, width int, height int) {
 	}
 	r.time = f32(scene.time)
 	mut cam := r.cam
-	cam.compute(f32(width) / f32(height))
+	if opts.camera == unsafe { nil } {
+		cam.compute(f32(width) / f32(height))
+	}
 	mut proj := cam.projection
 	if r.gpu.lang == .msl {
 		// Metal clips depth to 0..1, the projection is made for OpenGL's -1..1
@@ -97,8 +133,8 @@ pub fn (mut r Renderer3D) draw(scene &core.Scene, width int, height int) {
 	inv := cam.view.inverse()
 	r.right = inv.axis(0).normalized()
 	r.up = inv.axis(1).normalized()
-	gfx.apply_viewport(0, 0, width, height, true)
-	gfx.apply_scissor_rect(0, 0, width, height, true)
+	gfx.apply_viewport(opts.x, opts.y, width, height, true)
+	gfx.apply_scissor_rect(opts.x, opts.y, width, height, true)
 	if r.clear_to_fog {
 		r.draw_background(env)
 	}
@@ -113,6 +149,9 @@ pub fn (mut r Renderer3D) draw(scene &core.Scene, width int, height int) {
 	r.order.clear()
 	for it in r.items {
 		r.add_shadow(it)
+	}
+	if opts.grid {
+		r.add_grid(if opts.grid_step > 0 { opts.grid_step } else { f32(1) })
 	}
 	r.flush_billboards()
 	mut trans := r.items.filter(it.blend != .opaque || it.kind == .particles || it.kind == .trail)
@@ -132,8 +171,71 @@ pub fn (mut r Renderer3D) draw(scene &core.Scene, width int, height int) {
 		}
 	}
 	r.flush_billboards()
-	gfx.apply_viewport(0, 0, width, height, true)
-	gfx.apply_scissor_rect(0, 0, width, height, true)
+	gfx.apply_viewport(0, 0, fb_w, fb_h, true)
+	gfx.apply_scissor_rect(0, 0, fb_w, fb_h, true)
+}
+
+// add_grid: lines on the ground around the point the camera looks at, thin quads about a pixel wide that fade
+// with the distance; every 10th line is brighter, the x and z axes are red and blue.
+fn (mut r Renderer3D) add_grid(step f32) {
+	eye := r.cam.eye
+	fwd := r.cam.view.inverse().axis(2).neg().normalized()
+	// where the view direction meets the ground (or below the eye when looking up)
+	mut center := core.vec3(eye.x, 0, eye.z)
+	if fwd.y < -0.01 {
+		t := -eye.y / fwd.y
+		if t > 0 && t < 2000 {
+			center = eye + fwd.mul(t)
+		}
+	}
+	reach := f32(math.max(f32(math.abs(eye.y)) * 6, step * 30))
+	lines := int(math.min(reach / step, 60))
+	extent := f32(lines) * step
+	cx := f32(math.round(center.x / step)) * step
+	cz := f32(math.round(center.z / step)) * step
+	key := r.group('shape:white', .alpha)
+	y := f32(0.002)
+	seg := extent / 12
+	for i in -lines .. lines + 1 {
+		for axis in 0 .. 2 {
+			fixed := (if axis == 0 { cz } else { cx }) + f32(i) * step
+			idx := int(math.round(fixed / step))
+			is_axis := idx == 0
+			major := idx % 10 == 0
+			base := if is_axis { f32(0.9) } else if major { f32(0.32) } else { f32(0.14) }
+			col := if is_axis && axis == 0 {
+				core.rgba(220, 70, 70, 255) // the x axis (z = 0)
+			} else if is_axis {
+				core.rgba(70, 110, 230, 255) // the z axis (x = 0)
+			} else {
+				core.rgba(200, 200, 210, 255)
+			}
+			start := (if axis == 0 { cx } else { cz }) - extent
+			for k in 0 .. 24 {
+				a := start + f32(k) * seg
+				b := a + seg
+				mid := if axis == 0 {
+					core.vec3((a + b) / 2, y, fixed)
+				} else {
+					core.vec3(fixed, y, (a + b) / 2)
+				}
+				d := mid.distance(eye)
+				fade := 1 - mid.distance(core.vec3(cx, 0, cz)) / extent
+				if fade <= 0 {
+					continue
+				}
+				hw := f32(math.max(d * 0.0011, 0.0015)) * if is_axis { f32(1.6) } else { f32(1) }
+				c := pack_color(core.rgba(col.r, col.g, col.b, u8(255 * base * fade)))
+				if axis == 0 {
+					r.push_quad(key, core.vec3(a, y, fixed + hw), core.vec3(b, y, fixed + hw),
+						core.vec3(b, y, fixed - hw), core.vec3(a, y, fixed - hw), c)
+				} else {
+					r.push_quad(key, core.vec3(fixed - hw, y, a), core.vec3(fixed + hw, y, a),
+						core.vec3(fixed + hw, y, b), core.vec3(fixed - hw, y, b), c)
+				}
+			}
+		}
+	}
 }
 
 // Lights — the camera-independent state collect gathers from the tree.
