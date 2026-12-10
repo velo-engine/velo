@@ -3,7 +3,7 @@
 node Main {
   Environment3D { sky = [150, 165, 220]  ground = [95, 85, 90]  ambient = 0.85  fog_color = [110, 116, 160]  fog_density = 0.028 }
   node Sun {
-    DirectionalLight3D { direction = [-0.5, -1, -0.35]  color = [255, 226, 200]  intensity = 1.05 }
+    DirectionalLight3D { direction = [-0.5, -1, -0.35]  color = [255, 226, 200]  intensity = 1.05  shadows = true  shadow_distance = 45 }
   }
   node Camera {
     Transform3D { position = [0, 4, -8] }
@@ -53,6 +53,19 @@ node Main {
       Particles3D { preset = "heal" }
       HealZone { radius = 1.4 }
       PointLight3D { color = [120, 255, 150]  intensity = 1.2  range = 5 }
+    }
+    node Showcase {
+      # PBR: metallic 0 -> 1 left to right (rough above, smooth below); a brick wall with a normal map
+      Transform3D { position = [0, 0, 8] }
+      node S1 { Transform3D { position = [-3, 1.1, 0] }  MeshRenderer3D { mesh = "sphere"  color = [200, 60, 50]  pbr = true  metallic = 0  roughness = 0.9 } }
+      node S2 { Transform3D { position = [-1.5, 1.1, 0] }  MeshRenderer3D { mesh = "sphere"  color = [200, 60, 50]  pbr = true  metallic = 0  roughness = 0.2 } }
+      node S3 { Transform3D { position = [0, 1.1, 0] }  MeshRenderer3D { mesh = "sphere"  color = [230, 190, 90]  pbr = true  metallic = 1  roughness = 0.6 } }
+      node S4 { Transform3D { position = [1.5, 1.1, 0] }  MeshRenderer3D { mesh = "sphere"  color = [230, 190, 90]  pbr = true  metallic = 1  roughness = 0.2 } }
+      node S5 { Transform3D { position = [3, 1.1, 0] }  MeshRenderer3D { mesh = "sphere"  color = [200, 205, 215]  pbr = true  metallic = 1  roughness = 0.05 } }
+      node Wall {
+        Transform3D { position = [0, 1.5, 3]  scale = [6, 3, 0.4] }
+        MeshRenderer3D { mesh = "cube"  color = [190, 120, 95]  pbr = true  roughness = 0.8  normal_map = @asset("d3a10020")  uv_scale = [3, 1.5] }
+      }
     }
     node Torch1 from @asset("d3a10006") { Transform3D { position = [5.5, 0, 5.5] } }
     node Torch2 from @asset("d3a10006") { Transform3D { position = [-5.5, 0, 5.5] } }

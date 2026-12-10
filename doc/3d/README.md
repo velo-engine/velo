@@ -52,14 +52,25 @@ node Main {
 |---|---|
 | `Transform3D` | 3D position, rotation and scale of a node |
 | `Camera3D` | The view: `fov`, `near`, `far`, `target` (a node to look at). `world_to_screen` and `screen_ray` support HUD markers and picking. |
-| `DirectionalLight3D` | The sun: `direction`, `color`, `intensity` |
+| `DirectionalLight3D` | The sun: `direction`, `color`, `intensity`. `shadows = true` turns on real-time shadow maps (`shadow_distance`, `shadow_strength`, `shadow_bias`, `shadow_resolution`). |
 | `PointLight3D` | Light from the node, fading out at `range`. `flicker` for fire. Up to 4 at once. |
 | `Environment3D` | Sky and ground ambient light, and distance fog. The background is a sky gradient in the fog color. |
-| `MeshRenderer3D` | A built-in shape (`cube`, `sphere`, `cylinder`, `cone`, `capsule`, `plane`, `torus`, `ring`, `disc`, `grid`) or a model. Fields: `texture` or a built-in `pattern`, `color`, `emissive`, `rim`, `blend` (`opaque`, `alpha`, `additive`), `unlit`, `uv_scale`, `uv_scroll`, `shadow`. |
-| `SkinnedModel3D` | An animated model. Fields: `clip`, `speed`, `looping`, `in_place` (drops the clip's root motion), `fade` (cross-fade on `play(name)`), `color`, `emissive`, `rim`. Methods: `hit_flash()`, `bone_world(name)`. |
+| `MeshRenderer3D` | A built-in shape (`cube`, `sphere`, `cylinder`, `cone`, `capsule`, `plane`, `torus`, `ring`, `disc`, `grid`) or a model. Fields: `texture` or a built-in `pattern`, `color`, `emissive`, `rim`, `blend` (`opaque`, `alpha`, `additive`), `unlit`, `uv_scale`, `uv_scroll`, `shadow` (blob), `cast_shadow`, `receive_shadow`, and the material fields `pbr`, `metallic`, `roughness`, `normal_map`, `metal_rough_map`, `normal_strength`. |
+| `SkinnedModel3D` | An animated model. Fields: `clip`, `speed`, `looping`, `in_place` (drops the clip's root motion), `fade` (cross-fade on `play(name)`), `color`, `emissive`, `rim`, `cast_shadow`, `receive_shadow`, `pbr`, `normal_strength`. Methods: `hit_flash()`, `bone_world(name)`. |
 | `BoneAttach3D` | Keeps a child node at a bone (weapons, hand effects) |
 | `Particles3D` | Camera-facing particles. Presets: `fire`, `smoke`, `sparkle`, `magic`, `dust`, `explosion`, `fireflies`, `portal`, `snow`, `rain`, `heal`, `embers`. Every field can also be set by hand. `emit(n)` makes bursts. |
 | `Trail3D` | A ribbon left behind a moving node (dashes, swords, missiles) |
+
+## Shadows, normal maps and PBR
+
+- **Shadows**: set `shadows = true` on the sun. Opaque meshes and skinned models cast and receive (turn off per component with `cast_shadow` / `receive_shadow`); the round blob shadows are skipped while real ones are on. If surfaces show stripes raise `shadow_bias`; if shadows detach from objects lower it; a smaller `shadow_distance` gives sharper shadows.
+- **Normal maps**: `normal_map` on `MeshRenderer3D` (tangent space, OpenGL/glTF convention, green up), or a glTF model's own `normalTexture`. No tangents are needed in the mesh. Works with the cel look and with PBR.
+- **PBR**: `pbr = true` switches a mesh from the cel look to Cook-Torrance GGX shading with `metallic` and `roughness` (built-in shapes) or the glTF material's factors and metallic-roughness map (models; green = roughness, blue = metallic).
+
+```
+MeshRenderer3D { mesh = "sphere"  color = [230, 190, 90]  pbr = true  metallic = 1  roughness = 0.3 }
+MeshRenderer3D { mesh = "cube"  pbr = true  normal_map = @asset("d3a10020")  uv_scale = [3, 1.5] }
+```
 
 ## Models and skinned animation
 
@@ -71,8 +82,8 @@ See [models-and-animation.md](models-and-animation.md) for FBX and glTF/GLB impo
 
 ## Limitations
 
-- No real-time shadow maps. Round blob shadows are used instead.
-- No normal maps and no PBR materials.
+- Shadows are one directional shadow map (the first sun with `shadows`) around the camera; point lights cast none. Transparent meshes neither cast nor receive them. The editor's scene view draws no shadow maps.
+- PBR has no image-based lighting: reflections come from the sky/ground ambient colors. Lighting is not gamma-corrected.
 - One UV set per mesh.
-- ASCII FBX is not read. glTF is read without Draco compression, morph targets or PBR maps.
+- ASCII FBX is not read. glTF is read without Draco compression or morph targets.
 - The editor's scene view does not show the 3D world.

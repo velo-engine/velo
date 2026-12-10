@@ -7,6 +7,10 @@ import sokol.gfx
 //
 // mesh:      position, normal, uv (+ joints, weights when skinned) -> lit by a sun, a sky/ground ambient,
 //            up to 4 point lights, rim light, emissive, fog. Skinned meshes blend up to 4 of max_bones bones.
+//            Either cel-shaded (the default look) or PBR (Cook-Torrance GGX, metallic/roughness), with an optional
+//            tangent-space normal map (the tangent frame comes from screen-space derivatives, so meshes need no
+//            tangents) and the sun's shadow map.
+// shadow:    the same vertex shader, a fragment shader that writes the depth packed into rgba8 (the shadow map).
 // billboard: position, uv, color -> texture * color (particles, trails, blob shadows, glows).
 
 pub const max_bones = 64
@@ -30,7 +34,16 @@ const fs_camera = 6 // xyz camera position, w = fog density
 const fs_fog = 7 // rgb fog color, w = 1 for unlit
 const fs_uv = 8 // xy uv scale, zw uv offset
 const fs_points = 9 // 2 slots per light: xyz position + range, rgb color * intensity
-const fs_slots = 9 + 2 * max_point_lights
+const fs_material = 9 + 2 * max_point_lights // x metallic, y roughness, z flags (see mat_*), w normal map strength
+const fs_shadow = fs_material + 1 // x strength (0 = no shadows), y depth bias, z normal offset (world), w 1 / map size
+const fs_shadow_vp = fs_shadow + 1 // 4 slots: world -> shadow map u, v, depth (0..1)
+const fs_slots = fs_shadow_vp + 4
+
+// fs_material flags
+const mat_pbr = 1
+const mat_normal_map = 2
+const mat_mr_map = 4
+const mat_receive = 8
 
 enum Lang {
 	glsl410
@@ -149,57 +162,154 @@ ${skin}
 '
 }
 
-// the lighting, shared by both languages (P = fs params array, T = sampled texel)
-const light_body = '
-	vec4 base = T * P[${fs_tint}];
-	vec3 col;
-	if (P[${fs_fog}].w > 0.5) {
-		col = base.rgb + P[${fs_emissive}].rgb;
-	} else {
-		vec3 n = normalize(N);
-		vec3 v = normalize(P[${fs_camera}].xyz - W);
-		vec3 l = normalize(P[${fs_sun_dir}].xyz);
-		// Toon/cel lighting: wrapped diffuse is quantized into a few clean value bands.
-		float ndl = dot(n, l);
-		float diff = clamp((ndl + 0.35) / 1.35, 0.0, 1.0);
-		if (diff > 0.72) {
-			diff = 1.0;
-		} else if (diff > 0.42) {
-			diff = 0.72;
-		} else {
-			diff = 0.46;
-		}
-		vec3 amb = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, n.y * 0.5 + 0.5);
-		vec3 light = amb * 0.72 + P[${fs_sun_color}].rgb * diff;
-		for (int i = 0; i < ${max_point_lights}; i++) {
-			vec4 lp = P[${fs_points} + i * 2];
-			if (lp.w > 0.0) {
-				vec3 d = lp.xyz - W;
-				float dist = length(d);
-				float att = clamp(1.0 - dist / lp.w, 0.0, 1.0);
-				float point_diff = att * att * max(dot(n, d / max(dist, 0.0001)), 0.0);
-				if (point_diff > 0.45) {
-					point_diff = 0.72;
-				} else if (point_diff > 0.12) {
-					point_diff = 0.46;
-				} else {
-					point_diff = 0.0;
-				}
-				light += P[${fs_points} + i * 2 + 1].rgb * point_diff;
-			}
-		}
-		float facing = 1.0 - max(dot(n, v), 0.0);
-		float rim = smoothstep(0.48, 0.78, facing) * P[${fs_emissive}].w;
-		col = base.rgb * light + P[${fs_emissive}].rgb + vec3(rim);
-		float dist = length(P[${fs_camera}].xyz - W);
-		float fog = 1.0 - exp(-P[${fs_camera}].w * dist);
-		col = mix(col, P[${fs_fog}].rgb, clamp(fog, 0.0, 1.0));
-	}
+// the shading functions, shared by both languages
+const light_funcs = '
+vec3 pbr_brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec3 f0, vec3 radiance) {
+	float ndl = max(dot(n, l), 0.0);
+	float ndv = max(dot(n, v), 0.0001);
+	vec3 h = normalize(l + v);
+	float ndh = max(dot(n, h), 0.0);
+	float vdh = max(dot(v, h), 0.0);
+	float a = rough * rough;
+	float a2 = a * a;
+	float dd = ndh * ndh * (a2 - 1.0) + 1.0;
+	float d = a2 / (3.14159265 * dd * dd);
+	float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+	float g = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
+	vec3 f = f0 + (vec3(1.0) - f0) * pow(1.0 - vdh, 5.0);
+	vec3 spec = d * g * f / (4.0 * ndl * ndv + 0.0001);
+	vec3 kd = (vec3(1.0) - f) * (1.0 - metal);
+	return (kd * albedo / 3.14159265 + spec) * radiance * ndl;
+}
 '
+
+// the lighting, shared by both languages (P = fs params array, T = sampled texel, W = world position, N = normal,
+// UV = texture coordinates; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
+const light_body = '
+		vec4 base = T * P[${fs_tint}];
+		vec3 col;
+		if (P[${fs_fog}].w > 0.5) {
+			col = base.rgb + P[${fs_emissive}].rgb;
+		} else {
+			vec3 ng = normalize(N);
+			vec3 n = ng;
+			vec3 v = normalize(P[${fs_camera}].xyz - W);
+			vec3 l = normalize(P[${fs_sun_dir}].xyz);
+			int flags = int(P[${fs_material}].z + 0.5);
+			if ((flags & ${mat_normal_map}) != 0) {
+				// tangent frame from screen-space derivatives; v grows downward in the image, so the bitangent is flipped
+				vec3 tn = TEX_N(UV).xyz * 2.0 - 1.0;
+				tn.xy *= P[${fs_material}].w;
+				vec3 dp1 = dFdx(W);
+				vec3 dp2 = dFdy(W);
+				vec2 du1 = dFdx(UV);
+				vec2 du2 = dFdy(UV);
+				vec3 dp2p = cross(dp2, ng);
+				vec3 dp1p = cross(ng, dp1);
+				vec3 tt = dp2p * du1.x + dp1p * du2.x;
+				vec3 bb = dp2p * du1.y + dp1p * du2.y;
+				float inv = inversesqrt(max(max(dot(tt, tt), dot(bb, bb)), 0.000000000001));
+				n = normalize(tt * (inv * tn.x) - bb * (inv * tn.y) + ng * tn.z);
+			}
+			// the sun shadow map: 3x3 percentage-closer filtering, depth packed into rgba8
+			float sh = 1.0;
+			if (P[${fs_shadow}].x > 0.0 && (flags & ${mat_receive}) != 0) {
+				float ndl_g = clamp(dot(ng, l), 0.0, 1.0);
+				vec3 wp = W + ng * (P[${fs_shadow}].z * (1.0 - ndl_g));
+				vec4 sc = mat4(P[${fs_shadow_vp}], P[${fs_shadow_vp} + 1], P[${fs_shadow_vp} + 2], P[${fs_shadow_vp} + 3]) * vec4(wp, 1.0);
+				float zref = sc.z - P[${fs_shadow}].y;
+				if (sc.x > 0.0 && sc.x < 1.0 && sc.y > 0.0 && sc.y < 1.0 && zref < 1.0) {
+					float lit = 0.0;
+					for (int ix = -1; ix <= 1; ix++) {
+						for (int iy = -1; iy <= 1; iy++) {
+							vec2 o = vec2(float(ix), float(iy)) * P[${fs_shadow}].w;
+							float dep = dot(TEX_SH(sc.xy + o), vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
+							lit += (zref <= dep) ? 1.0 : 0.0;
+						}
+					}
+					sh = lit / 9.0;
+				}
+				sh = 1.0 - P[${fs_shadow}].x * (1.0 - sh);
+			}
+			float facing = 1.0 - max(dot(n, v), 0.0);
+			float rim = smoothstep(0.48, 0.78, facing) * P[${fs_emissive}].w;
+			vec3 amb = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, n.y * 0.5 + 0.5);
+			if ((flags & ${mat_pbr}) != 0) {
+				// physically based: Cook-Torrance GGX, metallic/roughness, hemisphere ambient with a rough reflection
+				float metal = P[${fs_material}].x;
+				float rough = P[${fs_material}].y;
+				if ((flags & ${mat_mr_map}) != 0) {
+					vec4 mr = TEX_MR(UV);
+					rough *= mr.g;
+					metal *= mr.b;
+				}
+				metal = clamp(metal, 0.0, 1.0);
+				rough = clamp(rough, 0.045, 1.0);
+				vec3 albedo = base.rgb;
+				vec3 f0 = mix(vec3(0.04), albedo, metal);
+				vec3 lo = pbr_brdf(n, v, l, albedo, metal, rough, f0, P[${fs_sun_color}].rgb * (3.14159265 * sh));
+				for (int i = 0; i < ${max_point_lights}; i++) {
+					vec4 lp = P[${fs_points} + i * 2];
+					if (lp.w > 0.0) {
+						vec3 d = lp.xyz - W;
+						float dist = length(d);
+						float att = clamp(1.0 - dist / lp.w, 0.0, 1.0);
+						lo += pbr_brdf(n, v, d / max(dist, 0.0001), albedo, metal, rough, f0, P[${fs_points} + i * 2 + 1].rgb * (3.14159265 * att * att));
+					}
+				}
+				float ndv = max(dot(n, v), 0.0001);
+				vec3 fr = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
+				vec3 env = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, reflect(-v, n).y * 0.5 + 0.5);
+				vec3 ambient = amb * 0.72 * albedo * (1.0 - metal) * (vec3(1.0) - fr) + env * 0.72 * fr * (1.0 - rough * 0.65);
+				col = lo + ambient + P[${fs_emissive}].rgb + vec3(rim);
+			} else {
+				// Toon/cel lighting: wrapped diffuse is quantized into a few clean value bands.
+				float ndl = dot(n, l);
+				float diff = clamp((ndl + 0.35) / 1.35, 0.0, 1.0);
+				if (diff > 0.72) {
+					diff = 1.0;
+				} else if (diff > 0.42) {
+					diff = 0.72;
+				} else {
+					diff = 0.46;
+				}
+				vec3 light = amb * 0.72 + P[${fs_sun_color}].rgb * (diff * sh);
+				for (int i = 0; i < ${max_point_lights}; i++) {
+					vec4 lp = P[${fs_points} + i * 2];
+					if (lp.w > 0.0) {
+						vec3 d = lp.xyz - W;
+						float dist = length(d);
+						float att = clamp(1.0 - dist / lp.w, 0.0, 1.0);
+						float point_diff = att * att * max(dot(n, d / max(dist, 0.0001)), 0.0);
+						if (point_diff > 0.45) {
+							point_diff = 0.72;
+						} else if (point_diff > 0.12) {
+							point_diff = 0.46;
+						} else {
+							point_diff = 0.0;
+						}
+						light += P[${fs_points} + i * 2 + 1].rgb * point_diff;
+					}
+				}
+				col = base.rgb * light + P[${fs_emissive}].rgb + vec3(rim);
+			}
+			float dist = length(P[${fs_camera}].xyz - W);
+			float fog = 1.0 - exp(-P[${fs_camera}].w * dist);
+			col = mix(col, P[${fs_fog}].rgb, clamp(fog, 0.0, 1.0));
+		}
+'
+
+fn msl_glue(src string) string {
+	return src.replace('vec2', 'float2').replace('vec3', 'float3').replace('vec4', 'float4').replace('mat4',
+		'float4x4').replace('inversesqrt', 'rsqrt').replace('dFdx', 'dfdx').replace('dFdy', 'dfdy')
+}
 
 fn mesh_fs(lang Lang) string {
 	if lang == .msl {
-		body := light_body.replace('vec4', 'float4').replace('vec3', 'float3').replace('P[', 'u.p[')
+		funcs := msl_glue(light_funcs)
+		body := msl_glue(light_body.replace('P[', 'u.p[').replace('TEX_N(', 'ntex.sample(smp, ').replace('TEX_MR(',
+			'mtex.sample(smp, ').replace('TEX_SH(', 'stex.sample(ssmp, ')).replace('sample(ssmp, sc.xy + o)',
+			'sample(ssmp, sc.xy + o, level(0))')
 		return '#include <metal_stdlib>
 using namespace metal;
 struct params { float4 p[${fs_slots}]; };
@@ -208,30 +318,62 @@ struct fs_in {
 	float3 normal [[user(locn1)]];
 	float2 uv [[user(locn2)]];
 };
-fragment float4 main0(fs_in in [[stage_in]], constant params& u [[buffer(0)]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+${funcs}
+fragment float4 main0(fs_in in [[stage_in]], constant params& u [[buffer(0)]], texture2d<float> tex [[texture(0)]], texture2d<float> ntex [[texture(1)]], texture2d<float> mtex [[texture(2)]], texture2d<float> stex [[texture(3)]], sampler smp [[sampler(0)]], sampler ssmp [[sampler(1)]]) {
 	float3 W = in.world;
 	float3 N = in.normal;
-	float4 T = tex.sample(smp, in.uv * u.p[${fs_uv}].xy + u.p[${fs_uv}].zw);
+	float2 UV = in.uv * u.p[${fs_uv}].xy + u.p[${fs_uv}].zw;
+	float4 T = tex.sample(smp, UV);
 ${body}
 	return float4(col, base.a);
 }
 '
 	}
-	body := light_body.replace('P[', 'fs_params[')
+	body := light_body.replace('P[', 'fs_params[').replace('TEX_N(', 'texture(nrm_smp, ').replace('TEX_MR(',
+		'texture(mr_smp, ').replace('TEX_SH(', 'texture(shadow_smp, ')
 	return glsl_header(lang) +
 		'uniform vec4 fs_params[${fs_slots}];
 uniform sampler2D tex_smp;
+uniform sampler2D nrm_smp;
+uniform sampler2D mr_smp;
+uniform sampler2D shadow_smp;
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
 layout(location = 0) out vec4 frag_color;
+${light_funcs}
 void main() {
 	vec3 W = v_world;
 	vec3 N = v_normal;
-	vec4 T = texture(tex_smp, v_uv * fs_params[${fs_uv}].xy +
-		fs_params[${fs_uv}].zw);
+	vec2 UV = v_uv * fs_params[${fs_uv}].xy + fs_params[${fs_uv}].zw;
+	vec4 T = texture(tex_smp, UV);
 ${body}
 	frag_color = vec4(col, base.a);
+}
+'
+}
+
+// shadow_fs: the depth of the fragment packed into the four 8-bit channels (read back by the mesh shader).
+fn shadow_fs(lang Lang) string {
+	if lang == .msl {
+		return '#include <metal_stdlib>
+using namespace metal;
+struct fs_in {
+	float4 pos [[position]];
+};
+fragment float4 main0(fs_in in [[stage_in]]) {
+	float4 e = fract(in.pos.z * float4(1.0, 255.0, 65025.0, 16581375.0));
+	e -= e.yzww * float4(1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0, 0.0);
+	return e;
+}
+'
+	}
+	return glsl_header(lang) +
+		'layout(location = 0) out vec4 frag_color;
+void main() {
+	vec4 e = fract(gl_FragCoord.z * vec4(1.0, 255.0, 65025.0, 16581375.0));
+	e -= e.yzww * vec4(1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0, 0.0);
+	frag_color = e;
 }
 '
 }
@@ -299,8 +441,15 @@ void main() {
 '
 }
 
-// make_shader compiles a vertex + fragment pair; `vs_slots`/`fs_slots_n` = vec4 uniforms (0 = none).
-fn make_shader(lang Lang, vs string, fs string, attrs []string, vs_slots int, fs_slots_n int, label string) !gfx.Shader {
+// ShaderImage — one texture a fragment shader samples: its GLSL name and the sampler slot (0 = linear, 1 = nearest).
+struct ShaderImage {
+	name    string
+	sampler int
+}
+
+// make_shader compiles a vertex + fragment pair; `vs_slots`/`fs_slots_n` = vec4 uniforms (0 = none). `images` are
+// the fragment shader's textures in slot order.
+fn make_shader(lang Lang, vs string, fs string, attrs []string, vs_slots int, fs_slots_n int, label string, images []ShaderImage) !gfx.Shader {
 	mut desc := gfx.ShaderDesc{}
 	unsafe { vmemset(&desc, 0, int(sizeof(desc))) }
 	desc.label = &char(label.str)
@@ -325,15 +474,26 @@ fn make_shader(lang Lang, vs string, fs string, attrs []string, vs_slots int, fs
 		desc.fs.uniform_blocks[0].uniforms[0].@type = .float4
 		desc.fs.uniform_blocks[0].uniforms[0].array_count = fs_slots_n
 	}
-	desc.fs.images[0].used = true
-	desc.fs.images[0].image_type = ._2d
-	desc.fs.images[0].sample_type = .float
-	desc.fs.samplers[0].used = true
-	desc.fs.samplers[0].sampler_type = .filtering
-	desc.fs.image_sampler_pairs[0].used = true
-	desc.fs.image_sampler_pairs[0].image_slot = 0
-	desc.fs.image_sampler_pairs[0].sampler_slot = 0
-	desc.fs.image_sampler_pairs[0].glsl_name = c'tex_smp'
+	for i, im in images {
+		nearest := im.sampler == 1
+		desc.fs.images[i].used = true
+		desc.fs.images[i].image_type = ._2d
+		desc.fs.images[i].sample_type = if nearest {
+			gfx.ImageSampleType.unfilterable_float
+		} else {
+			gfx.ImageSampleType.float
+		}
+		desc.fs.samplers[im.sampler].used = true
+		desc.fs.samplers[im.sampler].sampler_type = if nearest {
+			gfx.SamplerType.nonfiltering
+		} else {
+			gfx.SamplerType.filtering
+		}
+		desc.fs.image_sampler_pairs[i].used = true
+		desc.fs.image_sampler_pairs[i].image_slot = i
+		desc.fs.image_sampler_pairs[i].sampler_slot = im.sampler
+		desc.fs.image_sampler_pairs[i].glsl_name = &char(im.name.str)
+	}
 	shd := gfx.make_shader(&desc)
 	if gfx.query_shader_state(shd) != .valid {
 		gfx.destroy_shader(shd)

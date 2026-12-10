@@ -9,6 +9,7 @@ import velo.model3d
 #include "@VMODROOT/render3d/render3d.h"
 
 fn C.velo3d_depth(desc &gfx.PipelineDesc, compare int, write bool)
+fn C.velo3d_shadow_target(desc &gfx.PipelineDesc)
 
 // Vertex — the mesh vertex layout (64 bytes).
 struct Vertex {
@@ -80,9 +81,13 @@ mut:
 	shd_mesh  gfx.Shader
 	shd_skin  gfx.Shader
 	shd_bb    gfx.Shader
+	shd_sh    gfx.Shader // shadow map depth, static meshes
+	shd_shsk  gfx.Shader // shadow map depth, skinned meshes
 	pips      map[int]gfx.Pipeline // pipeline_key -> pipeline
 	smp       gfx.Sampler          // linear, repeat
 	smp_clamp gfx.Sampler
+	smp_near  gfx.Sampler // nearest, clamp (the shadow map)
+	shadow    ShadowMap
 	meshes    map[string]GpuMesh
 	textures  map[string]GpuTexture
 	white     gfx.Image
@@ -110,20 +115,34 @@ fn (mut g Gpu) init() bool {
 	}
 	g.lang = lang
 	mesh_attrs := ['position', 'normal', 'uv', 'joints', 'weights']
+	mesh_images := [ShaderImage{'tex_smp', 0}, ShaderImage{'nrm_smp', 0}, ShaderImage{'mr_smp', 0},
+		ShaderImage{'shadow_smp', 1}]
 	g.shd_mesh = make_shader(lang, mesh_vs(lang, false), mesh_fs(lang), mesh_attrs,
-		vs_static_slots, fs_slots, 'velo3d-mesh') or {
+		vs_static_slots, fs_slots, 'velo3d-mesh', mesh_images) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
 	}
 	g.shd_skin = make_shader(lang, mesh_vs(lang, true), mesh_fs(lang), mesh_attrs,
-		vs_skinned_slots, fs_slots, 'velo3d-skinned') or {
+		vs_skinned_slots, fs_slots, 'velo3d-skinned', mesh_images) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
 	}
 	g.shd_bb = make_shader(lang, billboard_vs(lang), billboard_fs(lang),
-		['position', 'uv', 'color'], 4, 0, 'velo3d-billboard') or {
+		['position', 'uv', 'color'], 4, 0, 'velo3d-billboard', [ShaderImage{'tex_smp', 0}]) or {
+		eprintln('[render3d] ${err}')
+		g.failed = true
+		return false
+	}
+	g.shd_sh = make_shader(lang, mesh_vs(lang, false), shadow_fs(lang), mesh_attrs, vs_static_slots,
+		0, 'velo3d-shadow', []ShaderImage{}) or {
+		eprintln('[render3d] ${err}')
+		g.failed = true
+		return false
+	}
+	g.shd_shsk = make_shader(lang, mesh_vs(lang, true), shadow_fs(lang), mesh_attrs,
+		vs_skinned_slots, 0, 'velo3d-shadow-skinned', []ShaderImage{}) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
@@ -138,6 +157,9 @@ fn (mut g Gpu) init() bool {
 	sd.wrap_u = .clamp_to_edge
 	sd.wrap_v = .clamp_to_edge
 	g.smp_clamp = gfx.make_sampler(&sd)
+	sd.min_filter = .nearest
+	sd.mag_filter = .nearest
+	g.smp_near = gfx.make_sampler(&sd)
 	g.white = make_rgba_image([u8(255), 255, 255, 255], 1, 1)
 	// billboards: a stream vertex buffer + a static quad index buffer
 	g.bb_vbuf = gfx.make_buffer(&gfx.BufferDesc{
@@ -167,7 +189,7 @@ fn (mut g Gpu) init() bool {
 	return true
 }
 
-// pipeline: kind 0 = mesh, 1 = skinned mesh, 2 = billboard.
+// pipeline: kind 0 = mesh, 1 = skinned mesh, 2 = billboard, 3 = shadow map (mesh), 4 = shadow map (skinned mesh).
 fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 	key := pipeline_key(kind, blend, cull)
 	if p := g.pips[key] {
@@ -191,7 +213,12 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 			offset: 20
 		}
 	} else {
-		pd.shader = if kind == 1 { g.shd_skin } else { g.shd_mesh }
+		pd.shader = match kind {
+			1 { g.shd_skin }
+			3 { g.shd_sh }
+			4 { g.shd_shsk }
+			else { g.shd_mesh }
+		}
 		pd.layout.buffers[0].stride = int(sizeof(Vertex))
 		pd.layout.attrs[0] = gfx.VertexAttrDesc{
 			format: .float3
@@ -241,10 +268,70 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 		}
 	}
 
+	if kind >= 3 {
+		C.velo3d_shadow_target(&pd)
+	}
 	pd.label = c'velo3d-pipeline'
 	p := gfx.make_pipeline(&pd)
 	g.pips[key] = p
 	return p
+}
+
+// ShadowMap — the sun's shadow map: an offscreen pass with an rgba8 target holding the packed depth.
+struct ShadowMap {
+mut:
+	size  int
+	img   gfx.Image
+	depth gfx.Image
+	atts  gfx.Attachments
+}
+
+// ensure_shadow_map creates the shadow render target (once per size).
+fn (mut g Gpu) ensure_shadow_map(size int) bool {
+	if g.shadow.size == size && g.shadow.size > 0 {
+		return true
+	}
+	if g.shadow.size > 0 {
+		gfx.destroy_attachments(g.shadow.atts)
+		gfx.destroy_image(g.shadow.img)
+		gfx.destroy_image(g.shadow.depth)
+		g.shadow = ShadowMap{}
+	}
+	img := gfx.make_image(&gfx.ImageDesc{
+		render_target: true
+		width:         size
+		height:        size
+		pixel_format:  .rgba8
+		sample_count:  1
+		label:         c'velo3d-shadow-map'
+	})
+	depth := gfx.make_image(&gfx.ImageDesc{
+		render_target: true
+		width:         size
+		height:        size
+		pixel_format:  .depth
+		sample_count:  1
+		label:         c'velo3d-shadow-depth'
+	})
+	mut ad := gfx.AttachmentsDesc{}
+	unsafe { vmemset(&ad, 0, int(sizeof(ad))) }
+	ad.colors[0].image = img
+	ad.depth_stencil.image = depth
+	ad.label = c'velo3d-shadow-attachments'
+	atts := gfx.make_attachments(&ad)
+	if gfx.query_attachments_state(atts) != .valid {
+		gfx.destroy_attachments(atts)
+		gfx.destroy_image(img)
+		gfx.destroy_image(depth)
+		return false
+	}
+	g.shadow = ShadowMap{
+		size:  size
+		img:   img
+		depth: depth
+		atts:  atts
+	}
+	return true
 }
 
 fn make_rgba_image(px []u8, w int, h int) gfx.Image {

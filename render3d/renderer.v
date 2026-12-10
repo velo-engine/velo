@@ -25,6 +25,10 @@ mut:
 	right core.Vec3
 	up    core.Vec3
 	time  f32
+	// The sun's shadow map of this frame (see prepare): set when it was rendered, read by setup_fs.
+	shadow_on     bool
+	shadow_vp     core.Mat4 // world -> shadow map (u, v, depth 0..1)
+	shadow_params [4]f32    // strength, depth bias, normal offset (meters), 1 / map size
 pub mut:
 	draw_calls int
 	triangles  int
@@ -72,6 +76,194 @@ pub:
 	// A ground grid on y = 0 with the x (red) and z (blue) axes, every `grid_step` world units.
 	grid      bool
 	grid_step f32 = 1
+}
+
+// prepare renders what the 3D pass samples, before the frame's render pass begins (a pass cannot be nested):
+// the sun's shadow map. velo.app calls it through App.world_prepass; without it (the editor's scene view) a
+// frame has no real shadows.
+pub fn (mut r Renderer3D) prepare(scene &core.Scene, width int, height int) {
+	r.shadow_on = false
+	if scene == unsafe { nil } || width <= 0 || height <= 0 {
+		return
+	}
+	r.items.clear()
+	r.cam = unsafe { nil }
+	mut fr := Lights{
+		sun: DirectionalLight3D{
+			intensity: 0
+		}
+	}
+	r.collect(scene.root, mut fr)
+	sun := fr.sun
+	if !fr.has_sun || !sun.shadows || sun.intensity <= 0 || r.cam == unsafe { nil } {
+		return
+	}
+	if !r.gpu.init() {
+		return
+	}
+	mut casters := []DrawItem{}
+	for it in r.items {
+		if it.blend == .opaque && r.casts_shadow(it) {
+			casters << it
+		}
+	}
+	if casters.len == 0 {
+		return
+	}
+	size := if sun.shadow_resolution < 256 { 256 } else if sun.shadow_resolution > 4096 { 4096 } else { sun.shadow_resolution }
+	if !r.gpu.ensure_shadow_map(size) {
+		return
+	}
+	mut cam := r.cam
+	aspect := f32(width) / f32(height)
+	cam.compute(aspect)
+	// a sphere around the part of the view frustum that gets shadows, so the map does not turn with the camera
+	near := cam.near
+	far := f32(math.max(near + 1, math.min(cam.far, sun.shadow_distance)))
+	th := f32(math.tan(cam.fov * math.pi / 360))
+	inv := cam.view.inverse()
+	mut corners := []core.Vec3{cap: 8}
+	for z in [near, far] {
+		hh := z * th
+		hw := hh * aspect
+		for sy in [f32(-1), 1] {
+			for sx in [f32(-1), 1] {
+				corners << inv.transform_point(core.vec3(sx * hw, sy * hh, -z))
+			}
+		}
+	}
+	mut center := core.vec3(0, 0, 0)
+	for c in corners {
+		center = center + c
+	}
+	center = center.mul(1.0 / f32(corners.len))
+	mut radius := f32(0)
+	for c in corners {
+		radius = f32(math.max(radius, c.distance(center)))
+	}
+	radius = f32(math.ceil(radius))
+	dir := sun.direction.normalized()
+	back := radius * 2
+	view := core.Mat4.look_at(center - dir.mul(back), center, core.vec3(0, 1, 0))
+	// snap the window to whole texels, so shadow edges do not crawl while the camera moves
+	texel := 2 * radius / f32(size)
+	cl := view.transform_point(center)
+	cx := f32(math.round(cl.x / texel)) * texel
+	cy := f32(math.round(cl.y / texel)) * texel
+	zfar := back + radius * 1.2
+	mut proj := core.Mat4.ortho(cx - radius, cx + radius, cy - radius, cy + radius, 0.1, zfar)
+	metal := r.gpu.lang == .msl
+	if metal {
+		mut fix := core.Mat4.identity()
+		fix.m[10] = 0.5
+		fix.m[14] = 0.5
+		proj = fix * proj
+	}
+	light_vp := proj * view
+	// world -> (u, v, depth): the texture's v runs the other way on Metal, and its depth is already 0..1
+	mut bias := core.Mat4.identity()
+	bias.m[0] = 0.5
+	bias.m[5] = if metal { f32(-0.5) } else { f32(0.5) }
+	bias.m[10] = if metal { f32(1) } else { f32(0.5) }
+	bias.m[12] = 0.5
+	bias.m[13] = 0.5
+	bias.m[14] = if metal { f32(0) } else { f32(0.5) }
+	r.shadow_vp = bias * light_vp
+	strength := if sun.shadow_strength < 0 {
+		f32(0)
+	} else if sun.shadow_strength > 1 {
+		f32(1)
+	} else {
+		sun.shadow_strength
+	}
+	bias_m := if sun.shadow_bias > 0 { sun.shadow_bias } else { f32(0) }
+	r.shadow_params = [strength, bias_m / zfar, texel * 1.5, f32(1) / f32(size)]!
+	// render the casters' depth
+	mut pass := gfx.Pass{}
+	pass.attachments = r.gpu.shadow.atts
+	pass.action.colors[0] = gfx.ColorAttachmentAction{
+		load_action: .clear
+		clear_value: gfx.Color{1, 1, 1, 1}
+	}
+	pass.action.depth = gfx.DepthAttachmentAction{
+		load_action: .clear
+		clear_value: 1
+	}
+	pass.label = c'velo3d-shadow-pass'
+	gfx.begin_pass(&pass)
+	gfx.apply_viewport(0, 0, size, size, true)
+	gfx.apply_scissor_rect(0, 0, size, size, true)
+	for it in casters {
+		r.draw_shadow_item(it, light_vp)
+	}
+	gfx.end_pass()
+	r.shadow_on = true
+}
+
+fn (r &Renderer3D) casts_shadow(it DrawItem) bool {
+	match it.kind {
+		.mesh {
+			c := unsafe { &MeshRenderer3D(it.comp) }
+			return c.cast_shadow
+		}
+		.skinned {
+			c := unsafe { &SkinnedModel3D(it.comp) }
+			return c.cast_shadow && c.data != unsafe { nil }
+		}
+		else {
+			return false
+		}
+	}
+}
+
+fn (mut r Renderer3D) draw_shadow_item(it DrawItem, light_vp core.Mat4) {
+	match it.kind {
+		.mesh {
+			c := unsafe { &MeshRenderer3D(it.comp) }
+			if c.model_data != unsafe { nil } {
+				m := c.model_data
+				key := 'model:${voidptr(m)}'
+				for i, me in m.meshes {
+					gm := r.gpu.mesh_for('${key}:${i}', &me)
+					r.draw_shadow_mesh(gm, it.world, light_vp, []core.Mat4{})
+				}
+			} else if gm := r.primitive_mesh(c) {
+				r.draw_shadow_mesh(gm, it.world, light_vp, []core.Mat4{})
+			}
+		}
+		.skinned {
+			s := unsafe { &SkinnedModel3D(it.comp) }
+			m := s.data
+			key := 'model:${voidptr(m)}'
+			for i, me in m.meshes {
+				gm := r.gpu.mesh_for('${key}:${i}', &me)
+				r.draw_shadow_mesh(gm, it.world, light_vp, if gm.skinned {
+					s.skin
+				} else {
+					[]core.Mat4{}
+				})
+			}
+		}
+		else {}
+	}
+}
+
+fn (mut r Renderer3D) draw_shadow_mesh(gm GpuMesh, world core.Mat4, light_vp core.Mat4, skin []core.Mat4) {
+	if gm.count == 0 {
+		return
+	}
+	skinned := gm.skinned && skin.len > 0
+	gfx.apply_pipeline(r.gpu.pipeline(if skinned { 4 } else { 3 }, .opaque, false))
+	mut b := gfx.Bindings{}
+	b.vertex_buffers[0] = gm.vbuf
+	b.index_buffer = gm.ibuf
+	gfx.apply_bindings(&b)
+	vs := r.vs_uniforms(light_vp, world, skin, skinned)
+	gfx.apply_uniforms(.vs, 0, &gfx.Range{
+		ptr:  vs.data
+		size: usize(vs.len * 4)
+	})
+	gfx.draw(0, gm.count, 1)
 }
 
 // draw renders the scene's 3D world into the current pass, `width` x `height` pixels.
@@ -171,6 +363,7 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 		}
 	}
 	r.flush_billboards()
+	r.shadow_on = false
 	gfx.apply_viewport(0, 0, fb_w, fb_h, true)
 	gfx.apply_scissor_rect(0, 0, fb_w, fb_h, true)
 }
@@ -351,6 +544,12 @@ fn (mut r Renderer3D) setup_fs(env Environment3D, sun DirectionalLight3D, has_su
 	for i, v in points {
 		r.fs[fs_points * 4 + i] = v
 	}
+	if r.shadow_on {
+		r.set_fs(fs_shadow, r.shadow_params)
+		for i in 0 .. 16 {
+			r.fs[fs_shadow_vp * 4 + i] = r.shadow_vp.m[i]
+		}
+	}
 }
 
 // draw_background: a vertical gradient from the fog color (horizon) to a deeper sky color, behind everything.
@@ -408,6 +607,45 @@ fn (mut r Renderer3D) model_texture(m &model3d.Model, key string, i int) ?gfx.Im
 	return t.img
 }
 
+// Maps — the textures of one draw besides the base color: normal map and metallic-roughness map (white = none).
+struct Maps {
+	nrm gfx.Image
+	mr  gfx.Image
+}
+
+// set_material fills the material slot: PBR on/off, factors, and which maps are real.
+fn (mut r Renderer3D) set_material(pbr bool, metallic f32, roughness f32, has_normal bool, has_mr bool, receive bool, normal_strength f32) {
+	mut flags := 0
+	if pbr {
+		flags |= mat_pbr
+	}
+	if has_normal {
+		flags |= mat_normal_map
+	}
+	if has_mr && pbr {
+		flags |= mat_mr_map
+	}
+	if receive {
+		flags |= mat_receive
+	}
+	r.set_fs(fs_material, [metallic, roughness, f32(flags), normal_strength]!)
+}
+
+// primitive_mesh: the GPU mesh of a built-in shape (uploaded on first use).
+fn (mut r Renderer3D) primitive_mesh(c &MeshRenderer3D) ?GpuMesh {
+	mut key := 'prim:${c.mesh}'
+	mut md := model3d.MeshData{}
+	if c.mesh == 'grid' {
+		key = 'prim:grid:${c.grid_cells}'
+		if key !in r.gpu.meshes {
+			md = model3d.grid(1, if c.grid_cells > 0 { c.grid_cells } else { 1 })
+		}
+	} else if key !in r.gpu.meshes {
+		md = model3d.primitive(c.mesh) or { return none }
+	}
+	return r.gpu.mesh_for(key, &md)
+}
+
 fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4) {
 	blend := blend_from(c.blend)
 	mut tint := color4(c.color, 1)
@@ -416,6 +654,8 @@ fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4) 
 	r.set_fs(fs_uv, [c.uv_scale.x, c.uv_scale.y, c.uv_offset.x, c.uv_offset.y]!)
 	r.fs[fs_fog * 4 + 3] = if c.unlit { f32(1) } else { f32(0) }
 	user_tex := r.texture_image(c.texture) or { r.gpu.pattern(c.pattern) }
+	user_nrm := r.texture_image(c.normal_map)
+	user_mr := r.texture_image(c.metal_rough_map)
 	if c.model_data != unsafe { nil } {
 		m := c.model_data
 		key := 'model:${voidptr(m)}'
@@ -423,25 +663,25 @@ fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4) 
 			gm := r.gpu.mesh_for('${key}:${i}', &me)
 			img := if c.texture.is_set() { user_tex } else { r.model_texture(m, key, me.texture) or {
 					user_tex} }
+			nrm := user_nrm or { r.model_texture(m, key, me.normal_texture) or { r.gpu.white } }
+			mr := user_mr or { r.model_texture(m, key, me.mr_texture) or { r.gpu.white } }
+			has_nrm := user_nrm != none || (me.normal_texture >= 0 && me.normal_texture < m.textures.len)
+			has_mr := user_mr != none || (me.mr_texture >= 0 && me.mr_texture < m.textures.len)
+			r.set_material(c.pbr, me.metallic, me.roughness, has_nrm, has_mr, c.receive_shadow,
+				c.normal_strength)
 			mc := color4(me.color, 1)
 			r.set_fs(fs_tint, [tint[0] * mc[0], tint[1] * mc[1], tint[2] * mc[2], tint[3]]!)
-			r.draw_gpu_mesh(gm, img, world, blend, !c.double_sided, []core.Mat4{})
+			r.draw_gpu_mesh(gm, img, Maps{nrm, mr}, world, blend, !c.double_sided, []core.Mat4{})
 		}
-	} else {
-		mut key := 'prim:${c.mesh}'
-		mut md := model3d.MeshData{}
-		if c.mesh == 'grid' {
-			key = 'prim:grid:${c.grid_cells}'
-			if key !in r.gpu.meshes {
-				md = model3d.grid(1, if c.grid_cells > 0 { c.grid_cells } else { 1 })
-			}
-		} else if key !in r.gpu.meshes {
-			md = model3d.primitive(c.mesh) or { return }
-		}
-		gm := r.gpu.mesh_for(key, &md)
+	} else if gm := r.primitive_mesh(c) {
 		r.set_fs(fs_tint, tint)
+		nrm := user_nrm or { r.gpu.white }
+		mr := user_mr or { r.gpu.white }
+		r.set_material(c.pbr, c.metallic, c.roughness, user_nrm != none, user_mr != none,
+			c.receive_shadow, c.normal_strength)
 		flat := c.mesh in ['plane', 'grid', 'disc']
-		r.draw_gpu_mesh(gm, user_tex, world, blend, !c.double_sided && !flat, []core.Mat4{})
+		r.draw_gpu_mesh(gm, user_tex, Maps{nrm, mr}, world, blend, !c.double_sided && !flat,
+			[]core.Mat4{})
 	}
 	r.fs[fs_fog * 4 + 3] = 0
 }
@@ -459,9 +699,14 @@ fn (mut r Renderer3D) draw_skinned(mut s SkinnedModel3D, world core.Mat4) {
 	for i, me in m.meshes {
 		gm := r.gpu.mesh_for('${key}:${i}', &me)
 		img := r.model_texture(m, key, me.texture) or { r.gpu.white }
+		nrm := r.model_texture(m, key, me.normal_texture) or { r.gpu.white }
+		mr := r.model_texture(m, key, me.mr_texture) or { r.gpu.white }
+		r.set_material(s.pbr, me.metallic, me.roughness, me.normal_texture >= 0
+			&& me.normal_texture < m.textures.len, me.mr_texture >= 0 && me.mr_texture < m.textures.len,
+			s.receive_shadow, s.normal_strength)
 		mc := color4(me.color, 1)
 		r.set_fs(fs_tint, [tint[0] * mc[0], tint[1] * mc[1], tint[2] * mc[2], tint[3]]!)
-		r.draw_gpu_mesh(gm, img, world, .opaque, false, if gm.skinned {
+		r.draw_gpu_mesh(gm, img, Maps{nrm, mr}, world, .opaque, false, if gm.skinned {
 			s.skin
 		} else {
 			[]core.Mat4{}
@@ -469,22 +714,12 @@ fn (mut r Renderer3D) draw_skinned(mut s SkinnedModel3D, world core.Mat4) {
 	}
 }
 
-fn (mut r Renderer3D) draw_gpu_mesh(gm GpuMesh, img gfx.Image, world core.Mat4, blend Blend, cull bool, skin []core.Mat4) {
-	if gm.count == 0 {
-		return
-	}
-	skinned := gm.skinned && skin.len > 0
-	gfx.apply_pipeline(r.gpu.pipeline(if skinned { 1 } else { 0 }, blend, cull))
-	mut b := gfx.Bindings{}
-	b.vertex_buffers[0] = gm.vbuf
-	b.index_buffer = gm.ibuf
-	b.fs.images[0] = img
-	b.fs.samplers[0] = r.gpu.smp
-	gfx.apply_bindings(&b)
+// vs_uniforms: the vertex shader's uniforms: view-projection, model matrix and, when skinned, the bone matrices.
+fn (r &Renderer3D) vs_uniforms(vp core.Mat4, world core.Mat4, skin []core.Mat4, skinned bool) []f32 {
 	slots := if skinned { vs_skinned_slots } else { vs_static_slots }
 	mut vs := []f32{len: slots * 4}
 	for i in 0 .. 16 {
-		vs[i] = r.vp.m[i]
+		vs[i] = vp.m[i]
 		vs[16 + i] = world.m[i]
 	}
 	if skinned {
@@ -500,6 +735,26 @@ fn (mut r Renderer3D) draw_gpu_mesh(gm GpuMesh, img gfx.Image, world core.Mat4, 
 			}
 		}
 	}
+	return vs
+}
+
+fn (mut r Renderer3D) draw_gpu_mesh(gm GpuMesh, img gfx.Image, maps Maps, world core.Mat4, blend Blend, cull bool, skin []core.Mat4) {
+	if gm.count == 0 {
+		return
+	}
+	skinned := gm.skinned && skin.len > 0
+	gfx.apply_pipeline(r.gpu.pipeline(if skinned { 1 } else { 0 }, blend, cull))
+	mut b := gfx.Bindings{}
+	b.vertex_buffers[0] = gm.vbuf
+	b.index_buffer = gm.ibuf
+	b.fs.images[0] = img
+	b.fs.images[1] = maps.nrm
+	b.fs.images[2] = maps.mr
+	b.fs.images[3] = if r.shadow_on { r.gpu.shadow.img } else { r.gpu.white }
+	b.fs.samplers[0] = r.gpu.smp
+	b.fs.samplers[1] = r.gpu.smp_near
+	gfx.apply_bindings(&b)
+	vs := r.vs_uniforms(r.vp, world, skin, skinned)
 	gfx.apply_uniforms(.vs, 0, &gfx.Range{
 		ptr:  vs.data
 		size: usize(vs.len * 4)
@@ -532,6 +787,9 @@ fn (mut r Renderer3D) push_quad(key string, a core.Vec3, b core.Vec3, c core.Vec
 }
 
 fn (mut r Renderer3D) add_shadow(it DrawItem) {
+	if r.shadow_on {
+		return // the sun's shadow map replaces the blob shadows
+	}
 	mut size := f32(0)
 	match it.kind {
 		.mesh {

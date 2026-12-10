@@ -31,7 +31,7 @@ model.sample(clip_index, time, looping, mut pose)
 - **Skeleton**: the bones are the skin joints, the nodes that animations move, and the ancestors of both. A mesh that is not skinned but sits under a bone follows that bone.
 - **Animations**: translation, rotation and scale channels with `LINEAR`, `STEP` and `CUBICSPLINE` interpolation, baked to 30 fps clips. A clip without a `name` is called `clip0`, `clip1`, ...
 - **Textures**: PNG and JPEG, from a buffer view (usual in `.glb`), a data URI or a file next to the model. Keep the `.bin` and image files of a `.gltf` next to it, and do not rename them.
-- **Not read**: Draco and meshopt compressed meshes (export without compression), morph targets, normal/PBR maps, a second UV set, `KHR_texture_transform`, cameras and lights.
+- **Not read**: Draco and meshopt compressed meshes (export without compression), morph targets, occlusion and emissive maps, a second UV set, `KHR_texture_transform`, cameras and lights.
 
 ## Using a model
 

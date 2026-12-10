@@ -19,6 +19,12 @@ pub mut:
 	// Index into Model.textures for the base color, -1 = none.
 	texture int        = -1
 	color   core.Color = core.white // material base color
+	// PBR material: Index into Model.textures for the tangent-space normal map and the metallic-roughness map
+	// (glTF layout: green = roughness, blue = metallic), -1 = none, and the factors that scale them.
+	normal_texture int = -1
+	mr_texture     int = -1
+	metallic       f32
+	roughness      f32 = 0.6
 }
 
 pub fn (m &MeshData) vertex_count() int {

@@ -28,10 +28,16 @@ pub fn install(mut a app.App) &Renderer3D {
 	r := new_renderer(a.db)
 	a.world_data = r
 	a.world_draw = draw_world
+	a.world_prepass = prepass_world
 	return r
 }
 
 fn draw_world(data voidptr, scene &core.Scene, width int, height int) {
 	mut r := unsafe { &Renderer3D(data) }
 	r.draw(scene, width, height)
+}
+
+fn prepass_world(data voidptr, scene &core.Scene, width int, height int) {
+	mut r := unsafe { &Renderer3D(data) }
+	r.prepare(scene, width, height)
 }

@@ -70,6 +70,9 @@ pub mut:
 	// A renderer for a 3D world (velo.render3d's install sets it): called every frame inside the render pass,
 	// after the 2D world (a backdrop) and before Canvas nodes (the HUD), with the framebuffer size in pixels.
 	world_draw fn (data voidptr, scene &core.Scene, width int, height int) = unsafe { nil }
+	// Called every frame right before the render pass begins, with the same arguments: the place for offscreen passes
+	// the world draw samples (shadow maps), since passes cannot be nested.
+	world_prepass fn (data voidptr, scene &core.Scene, width int, height int) = unsafe { nil }
 	world_data voidptr
 mut:
 	keyboard_shown bool
@@ -315,6 +318,11 @@ fn on_frame(mut a App) {
 // end_with_world: gg's end of frame, with the 3D world drawn between the 2D world (sgl layer 0) and the HUD
 // (layer 1).
 fn (mut a App) end_with_world() {
+	if a.world_prepass != unsafe { nil } {
+		a.profiler.begin('prepass3d')
+		a.world_prepass(a.world_data, a.scene, sapp.width(), sapp.height())
+		a.profiler.end('prepass3d')
+	}
 	pass := gg.create_default_pass(a.ctx.clear_pass)
 	gfx.begin_pass(&pass)
 	render.draw_layer(0)

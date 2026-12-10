@@ -172,12 +172,24 @@ pub fn (c &Camera3D) screen_ray(s core.Vec2) (core.Vec3, core.Vec3) {
 // ---------- Lights and environment ----------
 
 // DirectionalLight3D — the sun: parallel light from `direction` (the way the light travels).
+//
+// With `shadows` on, the first sun renders a shadow map every frame around the camera: opaque meshes with
+// `cast_shadow` throw shadows onto meshes with `receive_shadow` (and replace the round blob shadows).
 pub struct DirectionalLight3D {
 	core.Component
 pub mut:
 	direction core.Vec3  = core.Vec3{-0.4, -1, -0.3}
 	color     core.Color = core.rgba(255, 244, 228, 255)
 	intensity f32        = 1
+	shadows   bool
+	// How far from the camera shadows reach (meters); a shorter range gives sharper shadows.
+	shadow_distance f32 = 40
+	// 0..1: how dark the shadows are.
+	shadow_strength f32 = 0.7
+	// Offset (meters) against self-shadowing speckle; raise it if surfaces look striped, lower it if shadows detach.
+	shadow_bias f32 = 0.05
+	// Shadow map size in pixels (a power of two: 1024, 2048, 4096).
+	shadow_resolution int = 2048
 }
 
 // PointLight3D — light from the node's position, fading to nothing at `range` (torches, magic, explosions).
@@ -223,7 +235,20 @@ pub mut:
 	uv_scroll    core.Vec2 // uv offset per second (water, conveyor belts, magic)
 	grid_cells   int = 16 // mesh = grid: quads per side (the texture repeats per quad)
 	shadow       bool // a soft round shadow on the ground (y = 0) under the node
-	shadow_size  f32            = 1
+	shadow_size  f32 = 1
+	// Real shadows from the sun's shadow map (see DirectionalLight3D.shadows).
+	cast_shadow    bool = true
+	receive_shadow bool = true
+	// Physically based shading (Cook-Torrance GGX) instead of the cel-shaded look. `metallic` and `roughness` (0..1)
+	// are for built-in shapes; a model uses its own material values.
+	pbr       bool
+	metallic  f32
+	roughness f32 = 0.5
+	// Tangent-space normal map (OpenGL / glTF convention, green up) and a glTF metallic-roughness map
+	// (green = roughness, blue = metallic) for built-in shapes; a model brings its own maps.
+	normal_map       assets.AssetRef[assets.Texture]
+	metal_rough_map  assets.AssetRef[assets.Texture]
+	normal_strength  f32            = 1
 	model_data   &model3d.Model = unsafe { nil } @[hide]
 	model_owned  bool           @[hide] // set_model: built in code, not in the model cache
 	model_ver    int            @[hide]
@@ -288,6 +313,13 @@ pub mut:
 	rim         f32
 	shadow      bool = true
 	shadow_size f32  = 0.9
+	// Real shadows from the sun's shadow map (see DirectionalLight3D.shadows).
+	cast_shadow    bool = true
+	receive_shadow bool = true
+	// Physically based shading with the model's own metallic/roughness values and maps (glTF); normal maps work
+	// with or without it.
+	pbr             bool
+	normal_strength f32 = 1
 	// state
 	time       f32            @[hide]
 	data       &model3d.Model = unsafe { nil } @[hide]

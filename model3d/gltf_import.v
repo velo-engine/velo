@@ -8,7 +8,8 @@ import velo.core
 
 // glTF 2.0 -> Model, from `.glb` (binary container) and `.gltf` (JSON, with a `.bin` file or data URIs).
 // Meshes (one MeshData per primitive), the skeleton (skin joints, animated nodes and their ancestors),
-// skin weights (JOINTS_0 / WEIGHTS_0), every animation baked to a Clip at 30 fps, and base color textures.
+// skin weights (JOINTS_0 / WEIGHTS_0), every animation baked to a Clip at 30 fps, and the base color, normal and
+// metallic-roughness textures with their factors.
 // glTF is already in meters and y-up, so no unit or axis conversion is needed.
 // Not read: Draco/meshopt compression, morph targets, cameras, lights, KHR_texture_transform, a second UV set.
 
@@ -559,38 +560,47 @@ mut:
 	by_image map[int]int // glTF image -> Model.textures
 }
 
-// material_look: the base color and base color texture (-1 = none) of material `mi`.
-fn (g &Gltf) material_look(mi int, dir string, mut m Model, mut tx GTextures) (core.Color, int) {
-	mut color := core.white
-	mut tex := -1
+// texture_slot: the Model.textures index of the glTF textureInfo `info` (-1 = none), reading the image once.
+fn (g &Gltf) texture_slot(info map[string]json2.Any, dir string, mut m Model, mut tx GTextures) int {
+	ti := jint(info, 'index', -1)
+	textures := jarr(g.root, 'textures')
+	if ti < 0 || ti >= textures.len {
+		return -1
+	}
+	img := jint(textures[ti].as_map(), 'source', -1)
+	if img < 0 {
+		return -1
+	}
+	if idx := tx.by_image[img] {
+		return idx
+	}
+	im := g.read_image(img, dir) or { return -1 }
+	m.textures << im
+	tx.by_image[img] = m.textures.len - 1
+	return m.textures.len - 1
+}
+
+// apply_material: the base color, base color texture, normal map, metallic-roughness map and PBR factors of
+// material `mi` (-1 = none) into `md`.
+fn (g &Gltf) apply_material(mi int, dir string, mut m Model, mut tx GTextures, mut md MeshData) {
 	mats := jarr(g.root, 'materials')
 	if mi < 0 || mi >= mats.len {
-		return color, tex
+		return
 	}
-	pbr := jobj(mats[mi].as_map(), 'pbrMetallicRoughness')
+	mat := mats[mi].as_map()
+	pbr := jobj(mat, 'pbrMetallicRoughness')
 	f := jnums(pbr, 'baseColorFactor')
 	if f.len >= 3 {
 		a := if f.len >= 4 { f[3] } else { 1.0 }
-		color = core.rgba(u8(math.clamp(f[0], 0, 1) * 255), u8(math.clamp(f[1], 0, 1) * 255), u8(math.clamp(f[2],
-			0, 1) * 255), u8(math.clamp(a, 0, 1) * 255))
+		md.color = core.rgba(u8(math.clamp(f[0], 0, 1) * 255), u8(math.clamp(f[1], 0, 1) * 255),
+			u8(math.clamp(f[2], 0, 1) * 255), u8(math.clamp(a, 0, 1) * 255))
 	}
-	bt := jobj(pbr, 'baseColorTexture')
-	ti := jint(bt, 'index', -1)
-	textures := jarr(g.root, 'textures')
-	if ti >= 0 && ti < textures.len {
-		img := jint(textures[ti].as_map(), 'source', -1)
-		if img >= 0 {
-			if idx := tx.by_image[img] {
-				return color, idx
-			}
-			if im := g.read_image(img, dir) {
-				m.textures << im
-				tx.by_image[img] = m.textures.len - 1
-				tex = m.textures.len - 1
-			}
-		}
-	}
-	return color, tex
+	md.texture = g.texture_slot(jobj(pbr, 'baseColorTexture'), dir, mut m, mut tx)
+	md.normal_texture = g.texture_slot(jobj(mat, 'normalTexture'), dir, mut m, mut tx)
+	md.mr_texture = g.texture_slot(jobj(pbr, 'metallicRoughnessTexture'), dir, mut m, mut tx)
+	// the glTF defaults are fully metallic and fully rough
+	md.metallic = f32(jf64(pbr, 'metallicFactor', 1))
+	md.roughness = f32(jf64(pbr, 'roughnessFactor', 1))
 }
 
 fn (g &Gltf) read_image(i int, dir string) ?Image {
@@ -669,7 +679,7 @@ fn (mut g Gltf) build_meshes(mut m Model, dir string) ! {
 			if md.name == '' {
 				md.name = 'mesh${node.mesh}_${pi}'
 			}
-			md.color, md.texture = g.material_look(jint(prim, 'material', -1), dir, mut m, mut tx)
+			g.apply_material(jint(prim, 'material', -1), dir, mut m, mut tx, mut md)
 			// positions (and normals) into model space
 			for v in 0 .. nv {
 				p := xf.transform_point(core.vec3(f32(pos[v * 3]), f32(pos[v * 3 + 1]), f32(pos[

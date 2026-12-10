@@ -257,6 +257,18 @@ pub fn Mat4.perspective(fov_y f32, aspect f32, near f32, far f32) Mat4 {
 	return r
 }
 
+// Mat4.ortho: a right-handed orthographic projection with depth mapped to -1..1.
+pub fn Mat4.ortho(left f32, right f32, bottom f32, top f32, near f32, far f32) Mat4 {
+	mut r := Mat4.identity()
+	r.m[0] = 2 / (right - left)
+	r.m[5] = 2 / (top - bottom)
+	r.m[10] = -2 / (far - near)
+	r.m[12] = -(right + left) / (right - left)
+	r.m[13] = -(top + bottom) / (top - bottom)
+	r.m[14] = -(far + near) / (far - near)
+	return r
+}
+
 // Mat4.look_at: the view matrix of a camera at `eye` looking at `target`.
 pub fn Mat4.look_at(eye Vec3, target Vec3, up Vec3) Mat4 {
 	f := (target - eye).normalized()
