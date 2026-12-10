@@ -1,0 +1,93 @@
+site_name: Velo Engine Documentation
+site_description: Documentation for the Velo game engine (V language, 2D, 3D, editor, mobile modules)
+site_url: https://velo-engine.github.io/velo/
+repo_url: https://github.com/velo-engine/velo
+repo_name: velo-engine/velo
+edit_uri: edit/main/doc/
+
+docs_dir: doc
+site_dir: site
+
+theme:
+  name: material
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.indexes
+    - search.suggest
+    - content.code.copy
+  palette:
+    - scheme: default
+      primary: indigo
+      accent: amber
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.highlight
+  - pymdownx.superfences
+  - pymdownx.details
+
+nav:
+  - Home: README.md
+  - Getting started:
+      - getting-started.md
+      - architecture.md
+  - Guides:
+      - guide/README.md
+      - Writing components: guide/components.md
+      - Scenes and saved data: guide/scenes-and-saves.md
+      - Input and gamepad: guide/input.md
+      - Localization: guide/localization.md
+      - Debugging: guide/debugging.md
+      - Time, timers and tweens: guide/time-timers-tweens.md
+      - Scenes and prefabs: guide/prefabs.md
+      - Screen, camera and draw order: guide/screen-camera.md
+      - Assets: guide/assets.md
+      - Audio: guide/audio.md
+  - 2D:
+      - 2d/README.md
+      - Sprites and shaders: 2d/sprites-and-shaders.md
+      - UI: 2d/ui.md
+      - Particles: 2d/particles.md
+      - Tile maps: 2d/tilemaps.md
+      - Lighting: 2d/lighting.md
+      - Animation: 2d/animation.md
+      - Physics: 2d/physics.md
+      - Path finding and AI: 2d/ai-navigation.md
+  - 3D:
+      - 3d/README.md
+      - Models and animation: 3d/models-and-animation.md
+  - Editor: editor/README.md
+  - Platforms:
+      - platforms/README.md
+      - Desktop: platforms/desktop.md
+      - Android and iOS: platforms/android-ios.md
+      - Web (Emscripten): platforms/web.md
+      - WebGL: platforms/webgl.md
+  - Mobile modules:
+      - modules/README.md
+      - AdMob: modules/admob.md
+      - Rating: modules/rating.md
+      - Facebook share: modules/facebook-share.md
+      - Game services: modules/game-services.md
+      - Locale: modules/locale.md
+  - API reference:
+      - api/README.md
+      - core: api/core.md
+      - app: api/app.md
+      - assets: api/assets.md
+      - serialize: api/serialize.md
+      - render: api/render.md
+      - audio: api/audio.md
+      - physics: api/physics.md
+      - kine2d: api/kine2d.md
+      - model3d: api/model3d.md
+      - render3d: api/render3d.md
+      - scenedoc: api/scenedoc.md
+      - editor: api/editor.md
+      - velo CLI: api/velo-cli.md
+  - Limitations and roadmap: limitations.md

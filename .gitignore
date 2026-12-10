@@ -16,3 +16,6 @@ tools/atlas
 
 # user-local bin folder (not part of the project)
 /~/.local/bin/
+
+# mkdocs static site output
+/site/
