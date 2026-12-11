@@ -478,12 +478,85 @@ async function model3d_tests() {
 	check('3d: not an FBX file', rejected)
 }
 
+// ---------- 4. glTF import (the same checks as tests/gltf_test.v) ----------
+
+// tri_gltf: a one-triangle glTF built in code: embedded buffer (positions + indices), one node moved by an animation.
+function tri_gltf(): string {
+	const buf = new Uint8Array(76)
+	const dv = new DataView(buf.buffer)
+	;[0, 0, 0, 1, 0, 0, 0, 1, 0].forEach((f, i) => dv.setFloat32(i * 4, f, true))
+	;[0, 1, 2, 0].forEach((v, i) => dv.setUint16(36 + i * 2, v, true))
+	// animation: times [0, 1], translation y [0,0,0] -> [0,2,0]
+	;[0, 1, 0, 0, 0, 0, 2, 0].forEach((f, i) => dv.setFloat32(44 + i * 4, f, true))
+	const b64 = Buffer.from(buf).toString('base64')
+	return `{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+"nodes":[{"name":"tri","mesh":0,"translation":[0,1,0]}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1,"material":0}]}],
+"materials":[{"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1]}}],
+"animations":[{"name":"rise","samplers":[{"input":2,"output":3}],"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}],
+"buffers":[{"byteLength":${buf.length},"uri":"data:application/octet-stream;base64,${b64}"}],
+"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":8},{"buffer":0,"byteOffset":44,"byteLength":8},{"buffer":0,"byteOffset":52,"byteLength":24}],
+"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"},
+{"bufferView":2,"componentType":5126,"count":2,"type":"SCALAR"},
+{"bufferView":3,"componentType":5126,"count":2,"type":"VEC3"}]}`
+}
+
+async function gltf_tests() {
+	const model3d = await import('../runtime/model3d.ts')
+	const assets = await import('../runtime/assets.ts')
+	const enc = (s: string) => new TextEncoder().encode(s)
+	const m = await model3d.import_gltf(enc(tri_gltf()))
+	const me = m.meshes[0]
+	check('gltf: one mesh of 3 vertices', m.meshes.length === 1 && me.vertex_count() === 3 && me.indices.join() === '0,1,2' && me.normals.length === 9 && me.uvs.length === 6)
+	check("gltf: the node's translation is baked into rest positions", me.positions[1] === 1 && me.positions[4] === 1 && me.positions[7] === 2, me.positions.join())
+	check('gltf: base color factor', me.color.r === 255 && me.color.g === 0)
+	check('gltf: glTF PBR defaults (metallic 1, roughness 1, no maps)', me.metallic === 1 && me.roughness === 1 && me.texture === -1 && me.normal_texture === -1 && me.mr_texture === -1)
+	check('gltf: counter-clockwise triangle in the xy plane faces +z', me.normals[2] > 0.99)
+	check('gltf: the animated node became a bone', m.bones.length === 1 && m.bones[0].name === 'tri')
+	check('gltf: baked 1 s clip at 30 fps', m.clips.length === 1 && m.clips[0].name === 'rise' && m.clips[0].frame_count() === 31 && m.clips[0].t[30][0].y === 2 && m.clips[0].t[0][0].y === 0, `${m.clips.length} clips`)
+	check('gltf: bounds', m.max.y === 2)
+	// GLB container: valid, but no meshes
+	const json = enc('{"asset":{"version":"2.0"},"nodes":[],"meshes":[]}')
+	const jlen = (json.length + 3) & ~3
+	const glb = new Uint8Array(20 + jlen).fill(0x20)
+	const gv = new DataView(glb.buffer)
+	gv.setUint32(0, 0x46546c67, true)
+	gv.setUint32(4, 2, true)
+	gv.setUint32(8, glb.length, true)
+	gv.setUint32(12, jlen, true)
+	gv.setUint32(16, 0x4e4f534a, true)
+	glb.set(json, 20)
+	let msg = ''
+	try {
+		await model3d.import_gltf(glb)
+	} catch (e) {
+		msg = (e as Error).message
+	}
+	check('gltf: GLB container without meshes', msg.includes('no meshes'), msg)
+	let rejected = false
+	try {
+		await model3d.import_gltf(enc('hello'))
+	} catch {
+		rejected = true
+	}
+	check('gltf: not a glTF file', rejected)
+	// a .gltf whose buffer is a separate file, read through the loader
+	const ext = tri_gltf().replace(/"uri":"data:[^"]*"/, '"uri":"tri%20data.bin"')
+	const bin = Buffer.from(/base64,([^"]*)"/.exec(tri_gltf())![1], 'base64')
+	let asked = ''
+	const me2 = (await model3d.import_gltf(enc(ext), async (uri) => ((asked = uri), new Uint8Array(bin)))).meshes[0]
+	check('gltf: external buffer through the loader', asked === 'tri data.bin' && me2.positions[7] === 2, asked)
+	check('gltf: .glb and .gltf are model assets', assets.kind_from_ext('a/b.GLB') === 'model' && assets.kind_from_ext('x.gltf') === 'model' && model3d.is_gltf_path('x.glb') && !model3d.is_gltf_path('x.fbx'))
+}
+
 const only = process.argv[2]
 if (!only || only === 'runtime') {
 	source_rules_test()
 	await runtime_tests()
 	await kine2d_ik_tests()
 	await model3d_tests()
+	await gltf_tests()
 }
 if ((!only || only === 'lang') && existsSync(join(webgl, 'node_modules', '.bin', 'esbuild'))) language_test()
 console.log(`${passes} passed, ${failures} failed`)

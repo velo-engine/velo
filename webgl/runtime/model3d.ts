@@ -1,9 +1,10 @@
 // velo.model3d for the WebGL runtime (model3d/*.v): 3D model data — meshes, a skeleton, animation clips, embedded
-// textures — the built-in primitives, and binary FBX import. GPU free; render3d.ts draws models.
+// textures — the built-in primitives, binary FBX import and glTF/GLB import. GPU free; render3d.ts draws models.
 //
-// Unlike desktop, FBX files are parsed before the game starts (FBX arrays are zlib-compressed and the browser only
-// inflates asynchronously): render3d registers an assets.preload_hooks entry that calls parse_model_asset for every
-// `model` asset, so load_fbx stays synchronous for game code.
+// Unlike desktop, model files are parsed before the game starts (FBX arrays are zlib-compressed and the browser only
+// inflates asynchronously; a .gltf may name a .bin buffer that has to be downloaded): render3d registers an
+// assets.preload_hooks entry that calls parse_model_asset for every `model` asset, so load_model / load_fbx /
+// load_gltf stay synchronous for game code.
 
 import * as core from './core.ts'
 import { Vec3, Quat, Mat4, vec3, rgba } from './core.ts'
@@ -1368,15 +1369,820 @@ export async function import_fbx(data: Uint8Array): Promise<Model> {
 	return m
 }
 
+// ---------- glTF import (model3d/gltf_import.v) ----------
+
+// glTF 2.0 -> Model, from `.glb` (binary container) and `.gltf` (JSON, with a `.bin` file or data URIs).
+// Meshes (one MeshData per primitive), the skeleton (skin joints, animated nodes and their ancestors), skin weights
+// (JOINTS_0 / WEIGHTS_0), every animation baked to a Clip at 30 fps, and the base color, normal and
+// metallic-roughness textures with their factors. glTF is already in meters and y-up.
+// Not read: Draco/meshopt compression, morph targets, cameras, lights, KHR_texture_transform, a second UV set.
+//
+// Buffers a `.gltf` names by path come through `load_uri` (in the browser: the asset next to the model). Images it
+// names by path are not read here: Image.file keeps the path, relative to the model, and render3d's preload finds
+// the texture asset. Embedded images (data URIs, GLB buffer views) land in Image.bytes.
+
+// UriLoader returns the bytes of a file a glTF names by a relative path (already percent-decoded), null if missing.
+export type UriLoader = (uri: string) => Promise<Uint8Array | null>
+
+const glb_magic = 0x46546c67 // 'glTF'
+const glb_chunk_json = 0x4e4f534a
+const glb_chunk_bin = 0x004e4942
+
+type JObj = Record<string, any>
+
+function jarr(m: JObj, k: string): any[] {
+	const a = m[k]
+	return Array.isArray(a) ? a : []
+}
+function jobj(m: JObj, k: string): JObj {
+	const a = m[k]
+	return a !== null && typeof a === 'object' && !Array.isArray(a) ? a : {}
+}
+function jint(m: JObj, k: string, def: number): number {
+	const a = m[k]
+	return typeof a === 'number' ? Math.trunc(a) : def
+}
+function jnum(m: JObj, k: string, def: number): number {
+	const a = m[k]
+	return typeof a === 'number' ? a : def
+}
+function jstr(m: JObj, k: string): string {
+	const a = m[k]
+	return typeof a === 'string' ? a : ''
+}
+function jnums(m: JObj, k: string): number[] {
+	return jarr(m, k).map((x) => (typeof x === 'number' ? x : 0))
+}
+function as_int(x: any): number {
+	return typeof x === 'number' ? Math.trunc(x) : -1
+}
+
+function comp_size(ct: number): number {
+	switch (ct) {
+		case 5120:
+		case 5121:
+			return 1
+		case 5122:
+		case 5123:
+			return 2
+		case 5125:
+		case 5126:
+			return 4
+	}
+	return 0
+}
+
+function type_ncomp(t: string): number {
+	switch (t) {
+		case 'SCALAR':
+			return 1
+		case 'VEC2':
+			return 2
+		case 'VEC3':
+			return 3
+		case 'VEC4':
+		case 'MAT2':
+			return 4
+		case 'MAT3':
+			return 9
+		case 'MAT4':
+			return 16
+	}
+	return 0
+}
+
+// comp reads one component; `norm` maps integers to [0, 1] (unsigned) or [-1, 1] (signed).
+function comp(dv: DataView, o: number, ct: number, norm: boolean): number {
+	switch (ct) {
+		case 5120: {
+			const v = dv.getInt8(o)
+			return norm ? Math.max(v / 127, -1) : v
+		}
+		case 5121: {
+			const v = dv.getUint8(o)
+			return norm ? v / 255 : v
+		}
+		case 5122: {
+			const v = dv.getInt16(o, true)
+			return norm ? Math.max(v / 32767, -1) : v
+		}
+		case 5123: {
+			const v = dv.getUint16(o, true)
+			return norm ? v / 65535 : v
+		}
+		case 5125:
+			return dv.getUint32(o, true)
+	}
+	return dv.getFloat32(o, true)
+}
+
+function pct_decode(s: string): string {
+	if (!s.includes('%')) return s
+	try {
+		return decodeURIComponent(s)
+	} catch {
+		return s
+	}
+}
+
+function base64_bytes(s: string): Uint8Array<ArrayBuffer> {
+	const bin = atob(s.replace(/\s/g, ''))
+	const out = new Uint8Array(bin.length)
+	for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+	return out
+}
+
+// load_uri: the bytes of a `data:` URI or of the file a relative URI names.
+async function load_uri(uri: string, loader: UriLoader | null): Promise<Uint8Array> {
+	if (uri.startsWith('data:')) {
+		const comma = uri.indexOf(',')
+		if (comma < 0) throw new Error('bad data URI')
+		return base64_bytes(uri.slice(comma + 1))
+	}
+	const b = loader === null ? null : await loader(pct_decode(uri))
+	if (b === null) throw new Error(`cannot read ${uri}`)
+	return b
+}
+
+class GNode {
+	name = ''
+	parent = -1
+	children: number[] = []
+	t = new Vec3()
+	r = Quat.identity()
+	s = new Vec3(1, 1, 1)
+	mesh = -1
+	skin = -1
+}
+
+// GChan — one animated property (translation, rotation or scale) of one bone.
+class GChan {
+	times: number[] = []
+	vals: number[] = []
+	interp = 0 // 0 linear, 1 step, 2 cubic spline
+	nc = 3 // 3 or 4
+	constructor(times: number[], vals: number[], interp: number, nc: number) {
+		this.times = times
+		this.vals = vals
+		this.interp = interp
+		this.nc = nc
+	}
+	// span finds the keys around `t`: indices lo and hi and the blend factor between them.
+	span(t: number): [number, number, number] {
+		const n = this.times.length
+		if (t <= this.times[0]) return [0, 0, 0]
+		if (t >= this.times[n - 1]) return [n - 1, n - 1, 0]
+		let lo = 0
+		let hi = n - 1
+		while (hi - lo > 1) {
+			const mid = (lo + hi) >> 1
+			if (this.times[mid] <= t) lo = mid
+			else hi = mid
+		}
+		const d = this.times[hi] - this.times[lo]
+		return [lo, hi, d > 0 ? (t - this.times[lo]) / d : 0]
+	}
+	// value reads component `k` of key `i` (cubic splines store in-tangent, value, out-tangent per key).
+	value(i: number, k: number): number {
+		return this.interp === 2 ? this.vals[(i * 3 + 1) * this.nc + k] : this.vals[i * this.nc + k]
+	}
+	// sample returns the channel's `nc` values at `t`, hermite/linear/step interpolated per component.
+	sample(t: number): number[] {
+		const [lo, hi, k] = this.span(t)
+		const out: number[] = new Array(this.nc)
+		for (let j = 0; j < this.nc; j++) {
+			if (lo === hi || this.interp === 1) {
+				out[j] = this.value(lo, j)
+			} else if (this.interp === 2) {
+				const dt = this.times[hi] - this.times[lo]
+				const v0 = this.value(lo, j)
+				const v1 = this.value(hi, j)
+				const b0 = this.vals[(lo * 3 + 2) * this.nc + j] * dt
+				const a1 = this.vals[hi * 3 * this.nc + j] * dt
+				const k2 = k * k
+				const k3 = k2 * k
+				out[j] = (2 * k3 - 3 * k2 + 1) * v0 + (k3 - 2 * k2 + k) * b0 + (-2 * k3 + 3 * k2) * v1 + (k3 - k2) * a1
+			} else {
+				out[j] = this.value(lo, j) + (this.value(hi, j) - this.value(lo, j)) * k
+			}
+		}
+		return out
+	}
+	// sample_quat: rotations blend along the shorter arc (spline results are renormalized).
+	sample_quat(t: number): Quat {
+		const [lo, hi, k] = this.span(t)
+		const q = (i: number) => new Quat(this.value(i, 0), this.value(i, 1), this.value(i, 2), this.value(i, 3)).normalized()
+		if (lo === hi || this.interp === 1) return q(lo)
+		if (this.interp === 2) {
+			const v = this.sample(t)
+			return new Quat(v[0], v[1], v[2], v[3]).normalized()
+		}
+		return q(lo).slerp(q(hi), k)
+	}
+}
+
+class Gltf {
+	root: JObj
+	buffers: Uint8Array[] = []
+	accessors: any[] = []
+	views: any[] = []
+	nodes: GNode[] = []
+	global: Mat4[] = [] // node -> model space
+	// skeleton
+	bone_of: number[] = [] // node -> bone index, -1 = not a bone
+	bone_src: number[] = [] // bone -> node
+	ibm_set: boolean[] = []
+	constructor(root: JObj) {
+		this.root = root
+	}
+
+	view_data(bv: number): [JObj, Uint8Array] {
+		if (bv < 0 || bv >= this.views.length) throw new Error(`bad bufferView ${bv}`)
+		const view = this.views[bv] as JObj
+		const bi = jint(view, 'buffer', 0)
+		if (bi < 0 || bi >= this.buffers.length) throw new Error(`bad buffer ${bi}`)
+		return [view, this.buffers[bi]]
+	}
+
+	// read_acc: `count * components` numbers of an accessor (integers converted when the accessor is `normalized`).
+	read_acc(i: number): [number[], number] {
+		if (i < 0 || i >= this.accessors.length) throw new Error(`bad accessor ${i}`)
+		const a = this.accessors[i] as JObj
+		const count = jint(a, 'count', 0)
+		const nc = type_ncomp(jstr(a, 'type'))
+		const ct = jint(a, 'componentType', 0)
+		const cs = comp_size(ct)
+		if (nc === 0 || cs === 0) throw new Error(`accessor ${i}: unsupported type`)
+		const norm = a.normalized === true
+		const out: number[] = new Array(count * nc).fill(0)
+		const bv = jint(a, 'bufferView', -1)
+		if (bv >= 0) {
+			const [view, buf] = this.view_data(bv)
+			const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+			const base = jint(view, 'byteOffset', 0) + jint(a, 'byteOffset', 0)
+			const elem = nc * cs
+			let stride = jint(view, 'byteStride', 0)
+			if (stride === 0) stride = elem
+			if (count > 0 && base + (count - 1) * stride + elem > buf.length) throw new Error(`accessor ${i} reads past its buffer`)
+			for (let e = 0; e < count; e++) for (let c = 0; c < nc; c++) out[e * nc + c] = comp(dv, base + e * stride + c * cs, ct, norm)
+		}
+		const sp = a.sparse
+		if (sp !== null && typeof sp === 'object') {
+			const n = jint(sp, 'count', 0)
+			const ix = jobj(sp, 'indices')
+			const vx = jobj(sp, 'values')
+			const [iview, ibuf] = this.view_data(jint(ix, 'bufferView', -1))
+			const [vview, vbuf] = this.view_data(jint(vx, 'bufferView', -1))
+			const idv = new DataView(ibuf.buffer, ibuf.byteOffset, ibuf.byteLength)
+			const vdv = new DataView(vbuf.buffer, vbuf.byteOffset, vbuf.byteLength)
+			const ict = jint(ix, 'componentType', 5125)
+			const ics = comp_size(ict)
+			const ibase = jint(iview, 'byteOffset', 0) + jint(ix, 'byteOffset', 0)
+			const vbase = jint(vview, 'byteOffset', 0) + jint(vx, 'byteOffset', 0)
+			if (ics === 0 || ibase + n * ics > ibuf.length || vbase + n * nc * cs > vbuf.length) throw new Error(`accessor ${i}: bad sparse data`)
+			for (let k = 0; k < n; k++) {
+				const at = comp(idv, ibase + k * ics, ict, false)
+				if (at < 0 || at >= count) continue
+				for (let c = 0; c < nc; c++) out[at * nc + c] = comp(vdv, vbase + (k * nc + c) * cs, ct, norm)
+			}
+		}
+		return [out, nc]
+	}
+
+	// ---------- Nodes ----------
+
+	load_nodes() {
+		const arr = jarr(this.root, 'nodes')
+		this.nodes = []
+		for (const n of arr) {
+			const nm: JObj = n !== null && typeof n === 'object' ? n : {}
+			const gn = new GNode()
+			gn.name = jstr(nm, 'name')
+			gn.mesh = jint(nm, 'mesh', -1)
+			gn.skin = jint(nm, 'skin', -1)
+			for (const c of jarr(nm, 'children')) {
+				const ci = as_int(c)
+				if (ci >= 0 && ci < arr.length) gn.children.push(ci)
+			}
+			const mat = jnums(nm, 'matrix')
+			if (mat.length === 16) {
+				;[gn.t, gn.r, gn.s] = Mat4.from_f64(mat).decompose()
+			} else {
+				const t = jnums(nm, 'translation')
+				const r = jnums(nm, 'rotation')
+				const s = jnums(nm, 'scale')
+				if (t.length === 3) gn.t = vec3(t[0], t[1], t[2])
+				if (r.length === 4) gn.r = new Quat(r[0], r[1], r[2], r[3]).normalized()
+				if (s.length === 3) gn.s = vec3(s[0], s[1], s[2])
+			}
+			this.nodes.push(gn)
+		}
+		for (let i = 0; i < this.nodes.length; i++) for (const c of this.nodes[i].children) this.nodes[c].parent = i
+	}
+
+	compute_globals() {
+		this.global = this.nodes.map(() => Mat4.identity())
+		const done: boolean[] = new Array(this.nodes.length).fill(false)
+		for (let i = 0; i < this.nodes.length; i++) this.compute_global(i, done, 0)
+	}
+
+	compute_global(i: number, done: boolean[], depth: number) {
+		if (done[i] || depth > this.nodes.length) return
+		done[i] = true // a cyclic file stops here instead of recursing forever
+		const n = this.nodes[i]
+		const local = Mat4.trs(n.t, n.r, n.s)
+		if (n.parent >= 0) {
+			this.compute_global(n.parent, done, depth + 1)
+			this.global[i] = this.global[n.parent].op_mul(local)
+		} else {
+			this.global[i] = local
+		}
+	}
+
+	// scene_nodes: the nodes reachable from the default scene's roots, parents first.
+	scene_nodes(): number[] {
+		const scenes = jarr(this.root, 'scenes')
+		const roots: number[] = []
+		if (scenes.length > 0) {
+			const si = jint(this.root, 'scene', 0)
+			const sc: JObj = scenes[si >= 0 && si < scenes.length ? si : 0] ?? {}
+			for (const r of jarr(sc, 'nodes')) {
+				const ri = as_int(r)
+				if (ri >= 0 && ri < this.nodes.length) roots.push(ri)
+			}
+		} else {
+			for (let i = 0; i < this.nodes.length; i++) if (this.nodes[i].parent < 0) roots.push(i)
+		}
+		const out: number[] = []
+		const seen: boolean[] = new Array(this.nodes.length).fill(false)
+		const stack = roots.slice().reverse()
+		while (stack.length > 0) {
+			const i = stack.pop()!
+			if (seen[i]) continue
+			seen[i] = true
+			out.push(i)
+			for (const c of this.nodes[i].children.slice().reverse()) stack.push(c)
+		}
+		return out
+	}
+
+	// ---------- Skeleton ----------
+
+	node_name(i: number): string {
+		const n = this.nodes[i].name
+		return n === '' ? `node${i}` : n
+	}
+
+	// add_bone gives node `i` a bone, its ancestors first.
+	add_bone(i: number, m: Model) {
+		if (this.bone_of[i] >= 0) return
+		const p = this.nodes[i].parent
+		let pb = -1
+		if (p >= 0) {
+			this.add_bone(p, m)
+			pb = this.bone_of[p]
+		}
+		if (this.bone_of[i] >= 0) return
+		const n = this.nodes[i]
+		this.bone_of[i] = m.bones.length
+		this.bone_src.push(i)
+		const b = new Bone()
+		b.name = this.node_name(i)
+		b.parent = pb
+		b.t = n.t.clone()
+		b.r = n.r.clone()
+		b.s = n.s.clone()
+		m.bones.push(b)
+	}
+
+	// build_skeleton: bones are the skin joints and the nodes animations move, plus their ancestors.
+	build_skeleton(m: Model) {
+		this.bone_of = new Array(this.nodes.length).fill(-1)
+		for (const sk of jarr(this.root, 'skins')) {
+			for (const j of jarr(sk ?? {}, 'joints')) {
+				const ji = as_int(j)
+				if (ji >= 0 && ji < this.nodes.length) this.add_bone(ji, m)
+			}
+		}
+		for (const an of jarr(this.root, 'animations')) {
+			for (const ch of jarr(an ?? {}, 'channels')) {
+				const tg = jobj(ch ?? {}, 'target')
+				const ni = jint(tg, 'node', -1)
+				const path = jstr(tg, 'path')
+				if (ni >= 0 && ni < this.nodes.length && (path === 'translation' || path === 'rotation' || path === 'scale')) this.add_bone(ni, m)
+			}
+		}
+		this.ibm_set = new Array(m.bones.length).fill(false)
+	}
+
+	// read_skins sets the inverse bind matrices of the joints.
+	read_skins(m: Model) {
+		for (const sk of jarr(this.root, 'skins')) {
+			const sm: JObj = sk ?? {}
+			const joints = jarr(sm, 'joints')
+			const ibm = jint(sm, 'inverseBindMatrices', -1)
+			if (ibm < 0) continue
+			const [vals, nc] = this.read_acc(ibm)
+			if (nc !== 16) throw new Error('inverseBindMatrices must be MAT4')
+			for (let k = 0; k < joints.length; k++) {
+				const j = as_int(joints[k])
+				if (j < 0 || j >= this.nodes.length || (k + 1) * 16 > vals.length) continue
+				const b = this.bone_of[j]
+				if (b >= 0) {
+					m.bones[b].inverse_bind = Mat4.from_f64(vals.slice(k * 16, (k + 1) * 16))
+					this.ibm_set[b] = true
+				}
+			}
+		}
+	}
+
+	// ---------- Meshes ----------
+
+	nearest_bone(i: number): number {
+		let cur = i
+		while (cur >= 0) {
+			if (this.bone_of[cur] >= 0) return this.bone_of[cur]
+			cur = this.nodes[cur].parent
+		}
+		return -1
+	}
+
+	// texture_slot: the Model.textures index of the glTF textureInfo `info` (-1 = none), reading the image once.
+	texture_slot(info: JObj, m: Model, by_image: Map<number, number>): number {
+		const ti = jint(info, 'index', -1)
+		const textures = jarr(this.root, 'textures')
+		if (ti < 0 || ti >= textures.length) return -1
+		const img = jint(textures[ti] ?? {}, 'source', -1)
+		if (img < 0) return -1
+		const known = by_image.get(img)
+		if (known !== undefined) return known
+		const im = this.read_image(img)
+		if (im === null) return -1
+		m.textures.push(im)
+		by_image.set(img, m.textures.length - 1)
+		return m.textures.length - 1
+	}
+
+	// apply_material: the base color, base color texture, normal map, metallic-roughness map and PBR factors of
+	// material `mi` (-1 = none) into `md`.
+	apply_material(mi: number, m: Model, by_image: Map<number, number>, md: MeshData) {
+		const mats = jarr(this.root, 'materials')
+		if (mi < 0 || mi >= mats.length) return
+		const mat: JObj = mats[mi] ?? {}
+		const pbr = jobj(mat, 'pbrMetallicRoughness')
+		const f = jnums(pbr, 'baseColorFactor')
+		if (f.length >= 3) {
+			const c8 = (x: number) => Math.trunc(Math.min(Math.max(x, 0), 1) * 255)
+			md.color = rgba(c8(f[0]), c8(f[1]), c8(f[2]), c8(f.length >= 4 ? f[3] : 1))
+		}
+		md.texture = this.texture_slot(jobj(pbr, 'baseColorTexture'), m, by_image)
+		md.normal_texture = this.texture_slot(jobj(mat, 'normalTexture'), m, by_image)
+		md.mr_texture = this.texture_slot(jobj(pbr, 'metallicRoughnessTexture'), m, by_image)
+		// the glTF defaults are fully metallic and fully rough
+		md.metallic = jnum(pbr, 'metallicFactor', 1)
+		md.roughness = jnum(pbr, 'roughnessFactor', 1)
+	}
+
+	// read_image: an embedded image's bytes, or the path (relative to the model) of an image file.
+	read_image(i: number): Image | null {
+		const images = jarr(this.root, 'images')
+		if (i < 0 || i >= images.length) return null
+		const im: JObj = images[i] ?? {}
+		const out = new Image()
+		out.name = jstr(im, 'name')
+		const uri = jstr(im, 'uri')
+		if (uri !== '') {
+			if (uri.startsWith('data:')) {
+				const comma = uri.indexOf(',')
+				if (comma < 0) return null
+				try {
+					out.bytes = base64_bytes(uri.slice(comma + 1))
+				} catch {
+					return null
+				}
+			} else {
+				out.file = pct_decode(uri)
+			}
+			return out
+		}
+		let view: JObj
+		let buf: Uint8Array
+		try {
+			;[view, buf] = this.view_data(jint(im, 'bufferView', -1))
+		} catch {
+			return null
+		}
+		const off = jint(view, 'byteOffset', 0)
+		const n = jint(view, 'byteLength', 0)
+		if (off < 0 || n <= 0 || off + n > buf.length) return null
+		out.bytes = buf.slice(off, off + n)
+		return out
+	}
+
+	build_meshes(m: Model) {
+		const meshes = jarr(this.root, 'meshes')
+		const skins = jarr(this.root, 'skins')
+		const by_image = new Map<number, number>()
+		for (const ni of this.scene_nodes()) {
+			const node = this.nodes[ni]
+			if (node.mesh < 0 || node.mesh >= meshes.length) continue
+			const mesh: JObj = meshes[node.mesh] ?? {}
+			// skin joint list: JOINTS_0 values index it
+			const joint_bone: number[] = []
+			const skinned = node.skin >= 0 && node.skin < skins.length
+			if (skinned) {
+				for (const j of jarr(skins[node.skin] ?? {}, 'joints')) {
+					const ji = as_int(j)
+					joint_bone.push(ji >= 0 && ji < this.nodes.length ? this.bone_of[ji] : -1)
+				}
+			}
+			// a rigid mesh follows the nearest bone above it (or its own)
+			const rigid_bone = skinned ? -1 : this.nearest_bone(ni)
+			const xf = skinned ? Mat4.identity() : this.global[ni]
+			const nxf = xf.inverse().transposed()
+			const prims = jarr(mesh, 'primitives')
+			for (let pi = 0; pi < prims.length; pi++) {
+				const prim: JObj = prims[pi] ?? {}
+				if ('KHR_draco_mesh_compression' in jobj(prim, 'extensions')) throw new Error('Draco compressed meshes are not supported; export without mesh compression')
+				const mode = jint(prim, 'mode', 4)
+				if (mode !== 4 && mode !== 5 && mode !== 6) continue // points and lines
+				const attrs = jobj(prim, 'attributes')
+				const pos_i = jint(attrs, 'POSITION', -1)
+				if (pos_i < 0) continue
+				const [pos] = this.read_acc(pos_i)
+				const nv = Math.trunc(pos.length / 3)
+				const md = new MeshData()
+				md.name = node.name !== '' ? node.name : jstr(mesh, 'name')
+				if (md.name === '') md.name = `mesh${node.mesh}_${pi}`
+				this.apply_material(jint(prim, 'material', -1), m, by_image, md)
+				// positions (and normals) into model space
+				for (let v = 0; v < nv; v++) {
+					const p = xf.transform_point(vec3(pos[v * 3], pos[v * 3 + 1], pos[v * 3 + 2]))
+					md.positions.push(p.x, p.y, p.z)
+				}
+				// indices (triangle strips and fans become lists)
+				let raw: number[]
+				const ii = jint(prim, 'indices', -1)
+				if (ii >= 0) raw = this.read_acc(ii)[0]
+				else raw = Array.from({ length: nv }, (_, k) => k)
+				for (const ix of raw) if (ix >= nv) throw new Error(`mesh ${md.name}: index out of range`)
+				if (mode === 4) {
+					md.indices = raw.slice(0, raw.length - (raw.length % 3))
+				} else if (mode === 5) {
+					for (let k = 0; k + 2 < raw.length; k++) {
+						if (k % 2 === 0) md.indices.push(raw[k], raw[k + 1], raw[k + 2])
+						else md.indices.push(raw[k + 1], raw[k], raw[k + 2])
+					}
+				} else {
+					for (let k = 1; k + 1 < raw.length; k++) md.indices.push(raw[0], raw[k], raw[k + 1])
+				}
+				if (md.indices.length === 0) continue
+				// normals: given, or smoothed from the faces
+				const ni_acc = jint(attrs, 'NORMAL', -1)
+				if (ni_acc >= 0) {
+					const [nrm] = this.read_acc(ni_acc)
+					for (let v = 0; v < nv; v++) {
+						const n = nxf.transform_dir(vec3(nrm[v * 3], nrm[v * 3 + 1], nrm[v * 3 + 2])).normalized()
+						md.normals.push(n.x, n.y, n.z)
+					}
+				} else {
+					md.normals = smooth_normals(md.positions, md.indices)
+				}
+				// UVs (glTF's v = 0 is already the top of the image)
+				const uv_i = jint(attrs, 'TEXCOORD_0', -1)
+				if (uv_i >= 0) {
+					const [uv] = this.read_acc(uv_i)
+					for (let v = 0; v < nv; v++) md.uvs.push(uv[v * 2], uv[v * 2 + 1])
+				} else {
+					md.uvs = new Array(nv * 2).fill(0)
+				}
+				// skin weights
+				const ji = jint(attrs, 'JOINTS_0', -1)
+				const wi = jint(attrs, 'WEIGHTS_0', -1)
+				if (skinned && ji >= 0 && wi >= 0) {
+					const [jn] = this.read_acc(ji)
+					const [wt] = this.read_acc(wi)
+					for (let v = 0; v < nv; v++) {
+						let sum = 0
+						let ws = [0, 0, 0, 0]
+						const bs = [0, 0, 0, 0]
+						for (let j = 0; j < 4; j++) {
+							const ji2 = Math.trunc(jn[v * 4 + j])
+							const b = ji2 >= 0 && ji2 < joint_bone.length ? joint_bone[ji2] : -1
+							if (b >= 0) {
+								bs[j] = b
+								ws[j] = wt[v * 4 + j]
+								sum += ws[j]
+							}
+						}
+						if (sum <= 0) {
+							ws = [1, 0, 0, 0]
+							sum = 1
+						}
+						for (let j = 0; j < 4; j++) {
+							md.joints.push(bs[j])
+							md.weights.push(ws[j] / sum)
+						}
+					}
+				} else if (rigid_bone >= 0) {
+					if (!this.ibm_set[rigid_bone]) {
+						m.bones[rigid_bone].inverse_bind = this.global[this.bone_src[rigid_bone]].inverse()
+						this.ibm_set[rigid_bone] = true
+					}
+					for (let v = 0; v < nv; v++) {
+						md.joints.push(rigid_bone, 0, 0, 0)
+						md.weights.push(1, 0, 0, 0)
+					}
+				}
+				m.meshes.push(md)
+			}
+		}
+		if (m.meshes.length === 0) throw new Error('no meshes')
+	}
+
+	// ---------- Animation ----------
+
+	build_clips(m: Model) {
+		const anims = jarr(this.root, 'animations')
+		for (let ai = 0; ai < anims.length; ai++) {
+			const am: JObj = anims[ai] ?? {}
+			const samplers = jarr(am, 'samplers')
+			const chans = new Map<string, GChan>() // '<bone>|T' / R / S
+			let tmax = 0
+			for (const ch of jarr(am, 'channels')) {
+				const cm: JObj = ch ?? {}
+				const tg = jobj(cm, 'target')
+				const ni = jint(tg, 'node', -1)
+				const path = jstr(tg, 'path')
+				const what = path === 'translation' ? 'T' : path === 'rotation' ? 'R' : path === 'scale' ? 'S' : ''
+				const si = jint(cm, 'sampler', -1)
+				if (ni < 0 || ni >= this.nodes.length || what === '' || si < 0 || si >= samplers.length) continue
+				const bone = this.bone_of[ni]
+				if (bone < 0) continue
+				const sm: JObj = samplers[si] ?? {}
+				const [times] = this.read_acc(jint(sm, 'input', -1))
+				const [vals, nc] = this.read_acc(jint(sm, 'output', -1))
+				const ip = jstr(sm, 'interpolation')
+				const interp = ip === 'STEP' ? 1 : ip === 'CUBICSPLINE' ? 2 : 0
+				const want = what === 'R' ? 4 : 3
+				const keys = interp === 2 ? 3 : 1
+				if (times.length === 0 || nc !== want || vals.length < times.length * keys * want) continue
+				if (times[times.length - 1] > tmax) tmax = times[times.length - 1]
+				chans.set(`${bone}|${what}`, new GChan(times, vals, interp, want))
+			}
+			if (chans.size === 0) continue
+			const frames = Math.round(tmax * bake_fps) + 1
+			const clip = new Clip()
+			clip.name = jstr(am, 'name') !== '' ? jstr(am, 'name') : `clip${ai}`
+			clip.duration = tmax
+			clip.fps = bake_fps
+			for (let f = 0; f < frames; f++) {
+				const t = f / bake_fps
+				const ft: Vec3[] = []
+				const fr: Quat[] = []
+				const fs: Vec3[] = []
+				for (let b = 0; b < m.bones.length; b++) {
+					const bone = m.bones[b]
+					let tv = bone.t.clone()
+					let rv = bone.r.clone()
+					let sv = bone.s.clone()
+					const ct = chans.get(`${b}|T`)
+					if (ct) {
+						const v = ct.sample(t)
+						tv = vec3(v[0], v[1], v[2])
+					}
+					const cr = chans.get(`${b}|R`)
+					if (cr) rv = cr.sample_quat(t)
+					const cs = chans.get(`${b}|S`)
+					if (cs) {
+						const v = cs.sample(t)
+						sv = vec3(v[0], v[1], v[2])
+					}
+					ft.push(tv)
+					fr.push(rv)
+					fs.push(sv)
+				}
+				clip.t.push(ft)
+				clip.r.push(fr)
+				clip.s.push(fs)
+			}
+			m.clips.push(clip)
+		}
+		m.clips.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+	}
+}
+
+// smooth_normals: per-vertex normals averaged from the faces that share the vertex.
+function smooth_normals(pos: number[], idx: number[]): number[] {
+	const n: number[] = new Array(pos.length).fill(0)
+	for (let t = 0; t + 2 < idx.length; t += 3) {
+		const a = idx[t] * 3
+		const b = idx[t + 1] * 3
+		const c = idx[t + 2] * 3
+		const pa = vec3(pos[a], pos[a + 1], pos[a + 2])
+		const pb = vec3(pos[b], pos[b + 1], pos[b + 2])
+		const pc = vec3(pos[c], pos[c + 1], pos[c + 2])
+		const f = pb.op_sub(pa).cross(pc.op_sub(pa)) // area weighted
+		for (const o of [a, b, c]) {
+			n[o] += f.x
+			n[o + 1] += f.y
+			n[o + 2] += f.z
+		}
+	}
+	for (let v = 0; v + 2 < n.length; v += 3) {
+		const d = vec3(n[v], n[v + 1], n[v + 2]).normalized()
+		if (d.length() < 0.5) {
+			n[v] = 0
+			n[v + 1] = 1
+			n[v + 2] = 0
+		} else {
+			n[v] = d.x
+			n[v + 1] = d.y
+			n[v + 2] = d.z
+		}
+	}
+	return n
+}
+
+// import_gltf builds a Model from the bytes of a `.glb` file or of a `.gltf` JSON document; `load_uri` reads the
+// buffers it names by a relative path (null: none can be read).
+export async function import_gltf(data: Uint8Array, loader: UriLoader | null = null): Promise<Model> {
+	const dv = new DataView(data.buffer, data.byteOffset, data.byteLength)
+	let json_text = ''
+	let glb_bin: Uint8Array = new Uint8Array(0)
+	let have_bin = false
+	if (data.length >= 12 && dv.getUint32(0, true) === glb_magic) {
+		if (dv.getUint32(4, true) !== 2) throw new Error('only glTF 2.0 is supported')
+		const total = Math.min(dv.getUint32(8, true), data.length)
+		let o = 12
+		while (o + 8 <= total) {
+			const clen = dv.getUint32(o, true)
+			const ctype = dv.getUint32(o + 4, true)
+			o += 8
+			if (o + clen > data.length) throw new Error('truncated GLB chunk')
+			if (ctype === glb_chunk_json && json_text === '') json_text = utf8(data.subarray(o, o + clen))
+			else if (ctype === glb_chunk_bin && !have_bin) {
+				glb_bin = data.subarray(o, o + clen)
+				have_bin = true
+			}
+			o += (clen + 3) & ~3
+		}
+		if (json_text === '') throw new Error('GLB has no JSON chunk')
+	} else {
+		json_text = utf8(data)
+	}
+	let root: any
+	try {
+		root = JSON.parse(json_text)
+	} catch (e) {
+		throw new Error(`not a glTF file (${e instanceof Error ? e.message : e})`)
+	}
+	if (root === null || typeof root !== 'object' || Array.isArray(root)) throw new Error('not a glTF file')
+	const g = new Gltf(root)
+	if (jstr(jobj(g.root, 'asset'), 'version') === '') throw new Error('not a glTF file (no asset.version)')
+	for (const ext of jarr(g.root, 'extensionsRequired')) {
+		if (ext === 'KHR_draco_mesh_compression' || ext === 'EXT_meshopt_compression') throw new Error(`${ext} is not supported; export without mesh compression`)
+	}
+	g.accessors = jarr(g.root, 'accessors')
+	g.views = jarr(g.root, 'bufferViews')
+	const bufs = jarr(g.root, 'buffers')
+	for (let i = 0; i < bufs.length; i++) {
+		const uri = jstr(bufs[i] ?? {}, 'uri')
+		if (uri === '') {
+			if (i !== 0) throw new Error(`buffer ${i} has no data`)
+			g.buffers.push(glb_bin)
+		} else {
+			g.buffers.push(await load_uri(uri, loader))
+		}
+	}
+	g.load_nodes()
+	g.compute_globals()
+	const m = new Model()
+	g.build_skeleton(m)
+	g.read_skins(m)
+	g.build_meshes(m)
+	g.build_clips(m)
+	m.compute_bounds()
+	return m
+}
+
+// is_gltf_path: whether a model file is glTF (.glb / .gltf) rather than FBX, by its extension.
+export function is_gltf_path(path: string): boolean {
+	const ext = path.slice(path.lastIndexOf('.') + 1).toLowerCase()
+	return ext === 'glb' || ext === 'gltf'
+}
+
 // ---------- Models parsed at preload ----------
 
 const parsed = new Map<string, Model | null>() // asset path -> model (null: it could not be read)
 
-// parse_model_asset parses a model's bytes (once per path) and decodes its embedded textures.
-export async function parse_model_asset(path: string, data: ArrayBuffer): Promise<void> {
+// parse_model_asset parses a model's bytes (once per path), FBX or glTF by the file's extension, and decodes its
+// embedded textures. `loader` reads the files a .gltf names by a relative path (its buffers).
+export async function parse_model_asset(path: string, data: ArrayBuffer, loader: UriLoader | null = null): Promise<void> {
 	if (parsed.has(path)) return
 	try {
-		const m = await import_fbx(new Uint8Array(data))
+		const bytes = new Uint8Array(data)
+		const m = is_gltf_path(path) ? await import_gltf(bytes, loader) : await import_fbx(bytes)
 		if (m.name === '') m.name = V_file_stem(path)
 		for (const img of m.textures) {
 			if (img.bytes.length === 0) continue
@@ -1393,12 +2199,21 @@ export async function parse_model_asset(path: string, data: ArrayBuffer): Promis
 	}
 }
 
-// load_fbx returns the model parsed at preload for `path` (an error if it was not, or could not be read).
-export function load_fbx(path: string): Model {
+// load_model returns the model parsed at preload for `path`, any supported format (an error if it was not, or could
+// not be read). load_fbx and load_gltf are the same lookup: the format was picked by extension at preload.
+export function load_model(path: string): Model {
 	const m = parsed.get(path)
 	if (m === undefined) throw new Error(`${V_file_name(path)}: model was not preloaded`)
 	if (m === null) throw new Error(`${V_file_name(path)}: cannot read the model`)
 	return m
+}
+
+export function load_fbx(path: string): Model {
+	return load_model(path)
+}
+
+export function load_gltf(path: string): Model {
+	return load_model(path)
 }
 
 function V_file_name(p: string): string {

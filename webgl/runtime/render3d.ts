@@ -761,7 +761,7 @@ function acquire_model(db: assets.AssetDatabase, id: string): model3d.Model | nu
 	try {
 		const a = db.load<assets.Model>(assets.Model, key)
 		path = a.path
-		m = model3d.load_fbx(a.path)
+		m = model3d.load_model(a.path)
 		console.log(`[render3d] loaded ${a.path.slice(a.path.lastIndexOf('/') + 1)}: ${m.triangle_count()} triangles, ${m.bones.length} bones, ${m.clips.length} clips`)
 	} catch (e) {
 		console.error(`[render3d] model ${id}: ${V.as_error(e).message}`)
@@ -785,31 +785,81 @@ export function preload_model(db: assets.AssetDatabase, key: string): boolean {
 	return acquire_model(db, key) !== null
 }
 
-// Before the game starts: parse every model asset (zlib needs the browser's asynchronous inflate) and decode its
-// textures, embedded ones or image assets next to the model.
+// Before the game starts: parse every model asset (FBX or glTF by extension; zlib needs the browser's asynchronous
+// inflate, a .gltf may name a .bin buffer) and decode its textures, embedded ones or image assets next to the model.
 assets.preload_hooks.push(async (db: assets.AssetDatabase) => {
 	for (const e of db.all()) {
 		if (e.kind !== 'model') continue
 		const bytes = db.data.bytes.get(e.id)
 		if (!bytes) continue
 		const path = db.abs_path(e)
-		await model3d.parse_model_asset(path, bytes)
+		const dir = e.path.includes('/') ? e.path.slice(0, e.path.lastIndexOf('/') + 1) : ''
+		// files a .gltf names by a path relative to it (buffers): other assets, downloaded now unless already
+		const loader = async (uri: string): Promise<Uint8Array | null> => {
+			const ab = await asset_bytes(db, join_rel(dir, uri))
+			return ab === null ? null : new Uint8Array(ab)
+		}
+		await model3d.parse_model_asset(path, bytes, loader)
 		let m: model3d.Model
 		try {
-			m = model3d.load_fbx(path)
+			m = model3d.load_model(path)
 		} catch {
 			continue
 		}
-		const dir = e.path.includes('/') ? e.path.slice(0, e.path.lastIndexOf('/') + 1) : ''
 		for (const img of m.textures) {
 			if (img.bitmap !== null || img.file === '') continue
-			const name = img.file.replace(/\\/g, '/').split('/').pop()!
-			const id = db.id_of(dir + name) ?? db.id_of(img.file)
-			const bmp = id === null ? undefined : db.data.images.get(id)
-			if (bmp) img.bitmap = bmp as ImageBitmap
+			const file = img.file.replace(/\\/g, '/')
+			const name = file.split('/').pop()!
+			const id = db.id_of(join_rel(dir, file)) ?? db.id_of(dir + name) ?? db.id_of(img.file)
+			if (id === null) continue
+			let bmp = db.data.images.get(id) as ImageBitmap | undefined
+			if (!bmp) {
+				// a texture packed into an atlas has no bitmap of its own: decode its file
+				const ab = await asset_bytes(db, id)
+				if (ab !== null) {
+					try {
+						bmp = await createImageBitmap(new Blob([ab]), { premultiplyAlpha: 'none', colorSpaceConversion: 'none' })
+					} catch (err) {
+						console.error(`[render3d] ${e.path}: texture ${img.file}: ${err}`)
+					}
+				}
+			}
+			if (bmp) img.bitmap = bmp
 		}
 	}
 })
+
+// join_rel: `rel` (a path relative to the folder `dir`, which ends in '/' or is '') as an asset path, '.' and '..'
+// resolved.
+function join_rel(dir: string, rel: string): string {
+	const out: string[] = []
+	for (const part of (dir + rel).replace(/\\/g, '/').split('/')) {
+		if (part === '' || part === '.') continue
+		if (part === '..') out.pop()
+		else out.push(part)
+	}
+	return out.join('/')
+}
+
+// asset_bytes: the bytes of the asset with this ID or path, from the preload or downloaded now (null: no such asset,
+// or the download failed).
+async function asset_bytes(db: assets.AssetDatabase, key: string): Promise<ArrayBuffer | null> {
+	const id = db.resolve(key)
+	if (id === null) return null
+	const have = db.data.bytes.get(id)
+	if (have) return have
+	const e = db.entry(id)!
+	try {
+		const r = await fetch(`${db.root}/${e.path.split('/').map(encodeURIComponent).join('/')}?v=${e.hash}`)
+		if (!r.ok) throw new Error(`HTTP ${r.status}`)
+		const ab = await r.arrayBuffer()
+		db.data.bytes.set(id, ab)
+		return ab
+	} catch (err) {
+		console.error(`[render3d] cannot download ${e.path}: ${err}`)
+		return null
+	}
+}
 
 // ---------- Shaders (render3d/shaders.v) ----------
 

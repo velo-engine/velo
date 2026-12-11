@@ -35,6 +35,8 @@ export function kind_from_ext(path: string): AssetKind {
 		case 'frag':
 			return 'shader'
 		case 'fbx':
+		case 'glb':
+		case 'gltf':
 			return 'model'
 	}
 	return 'unknown'
@@ -153,7 +155,7 @@ export class Shader {
 	version = 0
 }
 
-// Model — a 3D model file (.fbx) for velo.render3d (`model` fields); velo.model3d parses `data`.
+// Model — a 3D model file (.fbx, .glb, .gltf) for velo.render3d (`model` fields); velo.model3d parses `data`.
 export class Model {
 	static __vname = 'assets.Model'
 	id = ''
