@@ -146,10 +146,22 @@ export class DirectionalLight3D extends core.Component {
 		{ name: 'direction', type: 'Vec3' },
 		{ name: 'color', type: 'Color' },
 		{ name: 'intensity', type: 'f32' },
+		{ name: 'shadows', type: 'bool' },
+		{ name: 'shadow_distance', type: 'f32' },
+		{ name: 'shadow_strength', type: 'f32' },
+		{ name: 'shadow_bias', type: 'f32' },
+		{ name: 'shadow_resolution', type: 'int' },
 	]
 	direction = new Vec3(-0.4, -1, -0.3)
 	color = rgba(255, 244, 228, 255)
 	intensity = 1
+	// With `shadows` on, the first sun renders a shadow map every frame around the camera: opaque meshes with
+	// `cast_shadow` throw shadows onto meshes with `receive_shadow` (and replace the round blob shadows).
+	shadows = false
+	shadow_distance = 40 // how far from the camera shadows reach (meters); shorter gives sharper shadows
+	shadow_strength = 0.7 // 0..1: how dark the shadows are
+	shadow_bias = 0.05 // offset (meters) against self-shadowing speckle
+	shadow_resolution = 2048 // shadow map size in pixels (a power of two)
 }
 
 // PointLight3D — light from the node's position, fading to nothing at `range`. The renderer uses the first 4.
@@ -205,6 +217,14 @@ export class MeshRenderer3D extends core.Component {
 		{ name: 'grid_cells', type: 'int' },
 		{ name: 'shadow', type: 'bool' },
 		{ name: 'shadow_size', type: 'f32' },
+		{ name: 'cast_shadow', type: 'bool' },
+		{ name: 'receive_shadow', type: 'bool' },
+		{ name: 'pbr', type: 'bool' },
+		{ name: 'metallic', type: 'f32' },
+		{ name: 'roughness', type: 'f32' },
+		{ name: 'normal_map', type: 'asset:texture' },
+		{ name: 'metal_rough_map', type: 'asset:texture' },
+		{ name: 'normal_strength', type: 'f32' },
 	]
 	mesh = 'cube'
 	model = new assets.AssetRef('', assets.Model) // draws the model's meshes instead of `mesh`
@@ -221,6 +241,19 @@ export class MeshRenderer3D extends core.Component {
 	grid_cells = 16
 	shadow = false // a soft round shadow on the ground (y = 0) under the node
 	shadow_size = 1
+	// real shadows from the sun's shadow map (see DirectionalLight3D.shadows)
+	cast_shadow = true
+	receive_shadow = true
+	// physically based shading (Cook-Torrance GGX) instead of the cel-shaded look; `metallic` and `roughness`
+	// (0..1) are for built-in shapes, a model uses its own material values
+	pbr = false
+	metallic = 0
+	roughness = 0.5
+	// tangent-space normal map (OpenGL / glTF convention, green up) and a glTF metallic-roughness map
+	// (green = roughness, blue = metallic) for built-in shapes; a model brings its own maps
+	normal_map = new assets.AssetRef('', assets.Texture)
+	metal_rough_map = new assets.AssetRef('', assets.Texture)
+	normal_strength = 1
 	model_data: model3d.Model | null = null
 	model_owned = false // set_model: built in code, not in the model cache
 	model_ver = 0
@@ -273,6 +306,10 @@ export class SkinnedModel3D extends core.Component {
 		{ name: 'rim', type: 'f32' },
 		{ name: 'shadow', type: 'bool' },
 		{ name: 'shadow_size', type: 'f32' },
+		{ name: 'cast_shadow', type: 'bool' },
+		{ name: 'receive_shadow', type: 'bool' },
+		{ name: 'pbr', type: 'bool' },
+		{ name: 'normal_strength', type: 'f32' },
 	]
 	model = new assets.AssetRef('', assets.Model)
 	clip = '' // '' = the model's first clip
@@ -287,6 +324,13 @@ export class SkinnedModel3D extends core.Component {
 	rim = 0
 	shadow = true
 	shadow_size = 0.9
+	// real shadows from the sun's shadow map (see DirectionalLight3D.shadows)
+	cast_shadow = true
+	receive_shadow = true
+	// physically based shading with the model's own metallic/roughness values and maps; normal maps work with or
+	// without it
+	pbr = false
+	normal_strength = 1
 	// state
 	time = 0
 	data: model3d.Model | null = null
@@ -785,8 +829,17 @@ const fs_emissive = 5
 const fs_camera = 6
 const fs_fog = 7
 const fs_uv = 8
-const fs_points = 9
-const fs_slots = 9 + 2 * max_point_lights
+const fs_points = 9 // 2 slots per light: xyz position + range, rgb color * intensity
+const fs_material = 9 + 2 * max_point_lights // x metallic, y roughness, z flags (see mat_*), w normal map strength
+const fs_shadow = fs_material + 1 // x strength (0 = no shadows), y depth bias, z normal offset (world), w 1 / map size
+const fs_shadow_vp = fs_shadow + 1 // 4 slots: world -> shadow map u, v, depth (0..1)
+const fs_slots = fs_shadow_vp + 4
+
+// fs_material flags
+const mat_pbr = 1
+const mat_normal_map = 2
+const mat_mr_map = 4
+const mat_receive = 8
 
 const glsl_header = '#version 300 es\nprecision highp float;\nprecision highp int;\n'
 
@@ -834,32 +887,140 @@ ${skin}
 	)
 }
 
+// the shading functions. Material flags are tested with float math (GLSL ES 1.0 has no integer bit operations).
+const light_funcs = `
+bool has_flag(float flags, float bit) {
+	return mod(floor((flags + 0.5) / bit), 2.0) > 0.5;
+}
+vec3 pbr_brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec3 f0, vec3 radiance) {
+	float ndl = max(dot(n, l), 0.0);
+	float ndv = max(dot(n, v), 0.0001);
+	vec3 h = normalize(l + v);
+	float ndh = max(dot(n, h), 0.0);
+	float vdh = max(dot(v, h), 0.0);
+	float a = rough * rough;
+	float a2 = a * a;
+	float dd = ndh * ndh * (a2 - 1.0) + 1.0;
+	float d = a2 / (3.14159265 * dd * dd);
+	float k = (rough + 1.0) * (rough + 1.0) / 8.0;
+	float g = (ndl / (ndl * (1.0 - k) + k)) * (ndv / (ndv * (1.0 - k) + k));
+	vec3 f = f0 + (vec3(1.0) - f0) * pow(1.0 - vdh, 5.0);
+	vec3 spec = d * g * f / (4.0 * ndl * ndv + 0.0001);
+	vec3 kd = (vec3(1.0) - f) * (1.0 - metal);
+	return (kd * albedo / 3.14159265 + spec) * radiance * ndl;
+}
+`
+
+// the lighting, as in render3d/shaders.v (P = fs params array, T = sampled texel, W = world position, N = normal,
+// UV = texture coordinates; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
 const light_body = `
 	vec4 base = T * P[${fs_tint}];
 	vec3 col;
 	if (P[${fs_fog}].w > 0.5) {
 		col = base.rgb + P[${fs_emissive}].rgb;
 	} else {
-		vec3 n = normalize(N);
+		vec3 ng = normalize(N);
+		vec3 n = ng;
 		vec3 v = normalize(P[${fs_camera}].xyz - W);
 		vec3 l = normalize(P[${fs_sun_dir}].xyz);
-		float ndl = dot(n, l);
-		float diff = clamp((ndl + 0.35) / 1.35, 0.0, 1.0);
-		vec3 h = normalize(l + v);
-		float spec = pow(max(dot(n, h), 0.0), 32.0) * 0.25 * max(ndl, 0.0);
-		vec3 amb = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, n.y * 0.5 + 0.5);
-		vec3 light = amb + P[${fs_sun_color}].rgb * diff;
-		for (int i = 0; i < ${max_point_lights}; i++) {
-			vec4 lp = P[${fs_points} + i * 2];
-			if (lp.w > 0.0) {
-				vec3 d = lp.xyz - W;
-				float dist = length(d);
-				float att = clamp(1.0 - dist / lp.w, 0.0, 1.0);
-				light += P[${fs_points} + i * 2 + 1].rgb * att * att * max(dot(n, d / max(dist, 0.0001)), 0.0);
-			}
+		float flags = P[${fs_material}].z;
+		if (has_flag(flags, ${mat_normal_map}.0)) {
+			// tangent frame from screen-space derivatives; v grows downward in the image, so the bitangent is flipped
+			vec3 tn = TEX_N(UV).xyz * 2.0 - 1.0;
+			tn.xy *= P[${fs_material}].w;
+			vec3 dp1 = dFdx(W);
+			vec3 dp2 = dFdy(W);
+			vec2 du1 = dFdx(UV);
+			vec2 du2 = dFdy(UV);
+			vec3 dp2p = cross(dp2, ng);
+			vec3 dp1p = cross(ng, dp1);
+			vec3 tt = dp2p * du1.x + dp1p * du2.x;
+			vec3 bb = dp2p * du1.y + dp1p * du2.y;
+			float inv = inversesqrt(max(max(dot(tt, tt), dot(bb, bb)), 0.000000000001));
+			n = normalize(tt * (inv * tn.x) - bb * (inv * tn.y) + ng * tn.z);
 		}
-		float rim = pow(1.0 - max(dot(n, v), 0.0), 3.0) * P[${fs_emissive}].w;
-		col = base.rgb * light + P[${fs_sun_color}].rgb * spec + P[${fs_emissive}].rgb + vec3(rim);
+		// the sun shadow map: 3x3 percentage-closer filtering, depth packed into rgba8
+		float sh = 1.0;
+		if (P[${fs_shadow}].x > 0.0 && has_flag(flags, ${mat_receive}.0)) {
+			float ndl_g = clamp(dot(ng, l), 0.0, 1.0);
+			vec3 wp = W + ng * (P[${fs_shadow}].z * (1.0 - ndl_g));
+			vec4 sc = mat4(P[${fs_shadow_vp}], P[${fs_shadow_vp + 1}], P[${fs_shadow_vp + 2}], P[${fs_shadow_vp + 3}]) * vec4(wp, 1.0);
+			float zref = sc.z - P[${fs_shadow}].y;
+			if (sc.x > 0.0 && sc.x < 1.0 && sc.y > 0.0 && sc.y < 1.0 && zref < 1.0) {
+				float lit = 0.0;
+				for (int ix = -1; ix <= 1; ix++) {
+					for (int iy = -1; iy <= 1; iy++) {
+						vec2 o = vec2(float(ix), float(iy)) * P[${fs_shadow}].w;
+						float dep = dot(TEX_SH(sc.xy + o), vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
+						lit += (zref <= dep) ? 1.0 : 0.0;
+					}
+				}
+				sh = lit / 9.0;
+			}
+			sh = 1.0 - P[${fs_shadow}].x * (1.0 - sh);
+		}
+		float facing = 1.0 - max(dot(n, v), 0.0);
+		float rim = smoothstep(0.48, 0.78, facing) * P[${fs_emissive}].w;
+		vec3 amb = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, n.y * 0.5 + 0.5);
+		if (has_flag(flags, ${mat_pbr}.0)) {
+			// physically based: Cook-Torrance GGX, metallic/roughness, hemisphere ambient with a rough reflection
+			float metal = P[${fs_material}].x;
+			float rough = P[${fs_material}].y;
+			if (has_flag(flags, ${mat_mr_map}.0)) {
+				vec4 mr = TEX_MR(UV);
+				rough *= mr.g;
+				metal *= mr.b;
+			}
+			metal = clamp(metal, 0.0, 1.0);
+			rough = clamp(rough, 0.045, 1.0);
+			vec3 albedo = base.rgb;
+			vec3 f0 = mix(vec3(0.04), albedo, metal);
+			vec3 lo = pbr_brdf(n, v, l, albedo, metal, rough, f0, P[${fs_sun_color}].rgb * (3.14159265 * sh));
+			for (int i = 0; i < ${max_point_lights}; i++) {
+				vec4 lp = P[${fs_points} + i * 2];
+				if (lp.w > 0.0) {
+					vec3 d = lp.xyz - W;
+					float dist = length(d);
+					float att = clamp(1.0 - dist / lp.w, 0.0, 1.0);
+					lo += pbr_brdf(n, v, d / max(dist, 0.0001), albedo, metal, rough, f0, P[${fs_points} + i * 2 + 1].rgb * (3.14159265 * att * att));
+				}
+			}
+			float ndv = max(dot(n, v), 0.0001);
+			vec3 fr = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
+			vec3 env = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, reflect(-v, n).y * 0.5 + 0.5);
+			vec3 ambient = amb * 0.72 * albedo * (1.0 - metal) * (vec3(1.0) - fr) + env * 0.72 * fr * (1.0 - rough * 0.65);
+			col = lo + ambient + P[${fs_emissive}].rgb + vec3(rim);
+		} else {
+			// toon/cel lighting: wrapped diffuse is quantized into a few clean value bands
+			float ndl = dot(n, l);
+			float diff = clamp((ndl + 0.35) / 1.35, 0.0, 1.0);
+			if (diff > 0.72) {
+				diff = 1.0;
+			} else if (diff > 0.42) {
+				diff = 0.72;
+			} else {
+				diff = 0.46;
+			}
+			vec3 light = amb * 0.72 + P[${fs_sun_color}].rgb * (diff * sh);
+			for (int i = 0; i < ${max_point_lights}; i++) {
+				vec4 lp = P[${fs_points} + i * 2];
+				if (lp.w > 0.0) {
+					vec3 d = lp.xyz - W;
+					float dist = length(d);
+					float att = clamp(1.0 - dist / lp.w, 0.0, 1.0);
+					float point_diff = att * att * max(dot(n, d / max(dist, 0.0001)), 0.0);
+					if (point_diff > 0.45) {
+						point_diff = 0.72;
+					} else if (point_diff > 0.12) {
+						point_diff = 0.46;
+					} else {
+						point_diff = 0.0;
+					}
+					light += P[${fs_points} + i * 2 + 1].rgb * point_diff;
+				}
+			}
+			col = base.rgb * light + P[${fs_emissive}].rgb + vec3(rim);
+		}
 		float dist = length(P[${fs_camera}].xyz - W);
 		float fog = 1.0 - exp(-P[${fs_camera}].w * dist);
 		col = mix(col, P[${fs_fog}].rgb, clamp(fog, 0.0, 1.0));
@@ -867,25 +1028,45 @@ const light_body = `
 `
 
 function mesh_fs(): string {
-	const body = light_body.replace(/P\[/g, 'fs_params[')
+	const body = light_body
+		.replace(/P\[/g, 'fs_params[')
+		.replace(/TEX_N\(/g, 'texture(nrm_smp, ')
+		.replace(/TEX_MR\(/g, 'texture(mr_smp, ')
+		.replace(/TEX_SH\(/g, 'texture(shadow_smp, ')
 	return (
 		glsl_header +
 		`uniform vec4 fs_params[${fs_slots}];
 uniform sampler2D tex_smp;
+uniform sampler2D nrm_smp;
+uniform sampler2D mr_smp;
+uniform sampler2D shadow_smp;
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
 layout(location = 0) out vec4 frag_color;
+${light_funcs}
 void main() {
 	vec3 W = v_world;
 	vec3 N = v_normal;
-	vec4 T = texture(tex_smp, v_uv * fs_params[${fs_uv}].xy + fs_params[${fs_uv}].zw);
+	vec2 UV = v_uv * fs_params[${fs_uv}].xy + fs_params[${fs_uv}].zw;
+	vec4 T = texture(tex_smp, UV);
 ${body}
 	frag_color = vec4(col, base.a);
 }
 `
 	)
 }
+
+// shadow_fs: the depth of the fragment packed into the four 8-bit channels (read back by the mesh shader).
+const shadow_fs =
+	glsl_header +
+	`layout(location = 0) out vec4 frag_color;
+void main() {
+	vec4 e = fract(gl_FragCoord.z * vec4(1.0, 255.0, 65025.0, 16581375.0));
+	e -= e.yzww * vec4(1.0 / 255.0, 1.0 / 255.0, 1.0 / 255.0, 0.0);
+	frag_color = e;
+}
+`
 
 const billboard_vs =
 	glsl_header +
@@ -913,9 +1094,14 @@ void main() {
 }
 `
 
-// to_glsl100 rewrites the GLSL ES 3.0 shaders above for WebGL 1.
-function to_glsl100(src: string, vertex: boolean): string {
+// to_glsl100 rewrites the GLSL ES 3.0 shaders above for WebGL 1. `derivatives`: OES_standard_derivatives is on
+// (dFdx/dFdy for normal maps); without it normal maps are ignored.
+function to_glsl100(src: string, vertex: boolean, derivatives: boolean): string {
 	let s = src.replace('#version 300 es\n', '')
+	if (!vertex && s.includes('dFdx(')) {
+		if (derivatives) s = '#extension GL_OES_standard_derivatives : enable\n' + s
+		else s = s.replace(/dF(dx|dy)\(/g, '(0.0 * ')
+	}
 	s = s.replace(/layout\(location = \d+\) in /g, 'attribute ')
 	if (vertex) {
 		s = s.replace(/^out /gm, 'varying ')
@@ -950,6 +1136,13 @@ interface GpuMesh {
 	skinned: boolean
 }
 
+interface ShadowMap {
+	size: number
+	fb: WebGLFramebuffer
+	tex: WebGLTexture
+	depth: WebGLRenderbuffer
+}
+
 const max_billboards = 16384
 const BB_FLOATS = 6 // x y z u v rgba8 per vertex (24 bytes)
 
@@ -961,6 +1154,10 @@ class Gpu {
 	mesh_prog: Program | null = null
 	skin_prog: Program | null = null
 	bb_prog: Program | null = null
+	sh_prog: Program | null = null // shadow map depth, static meshes
+	shsk_prog: Program | null = null // shadow map depth, skinned meshes
+	derivatives = false
+	shadow: ShadowMap | null = null
 	meshes = new Map<string, GpuMesh>()
 	textures = new Map<string, WebGLTexture | null>() // null: cannot be made (not retried)
 	white: WebGLTexture | null = null
@@ -977,11 +1174,14 @@ class Gpu {
 		if (this.ok || this.failed) return this.ok
 		const gl = this.gl
 		this.uint32_ok = this.webgl2 || gl.getExtension('OES_element_index_uint') !== null
+		this.derivatives = this.webgl2 || gl.getExtension('OES_standard_derivatives') !== null
 		try {
 			const mesh_attrs = ['position', 'normal', 'uv', 'joints', 'weights']
 			this.mesh_prog = this.program(mesh_vs(false), mesh_fs(), mesh_attrs, 'mesh')
 			this.skin_prog = this.program(mesh_vs(true), mesh_fs(), mesh_attrs, 'skinned')
 			this.bb_prog = this.program(billboard_vs, billboard_fs, ['position', 'uv', 'color'], 'billboard')
+			this.sh_prog = this.program(mesh_vs(false), shadow_fs, mesh_attrs, 'shadow')
+			this.shsk_prog = this.program(mesh_vs(true), shadow_fs, mesh_attrs, 'shadow-skinned')
 		} catch (e) {
 			console.error(`[render3d] ${V.as_error(e).message}`)
 			this.failed = true
@@ -1005,7 +1205,7 @@ class Gpu {
 		const gl = this.gl
 		const compile = (type: number, src: string) => {
 			const sh = gl.createShader(type)!
-			gl.shaderSource(sh, this.webgl2 ? src : to_glsl100(src, type === gl.VERTEX_SHADER))
+			gl.shaderSource(sh, this.webgl2 ? src : to_glsl100(src, type === gl.VERTEX_SHADER, this.derivatives))
 			gl.compileShader(sh)
 			if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(`${label} shader does not compile: ${gl.getShaderInfoLog(sh)}`)
 			return sh
@@ -1017,7 +1217,11 @@ class Gpu {
 		gl.linkProgram(prog)
 		if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(`${label} shader does not link: ${gl.getProgramInfoLog(prog)}`)
 		gl.useProgram(prog)
+		// texture units: 0 base color, 1 normal map, 2 metallic-roughness map, 3 shadow map
 		gl.uniform1i(gl.getUniformLocation(prog, 'tex_smp'), 0)
+		gl.uniform1i(gl.getUniformLocation(prog, 'nrm_smp'), 1)
+		gl.uniform1i(gl.getUniformLocation(prog, 'mr_smp'), 2)
+		gl.uniform1i(gl.getUniformLocation(prog, 'shadow_smp'), 3)
 		return { prog, vs_params: gl.getUniformLocation(prog, 'vs_params'), fs_params: gl.getUniformLocation(prog, 'fs_params') }
 	}
 
@@ -1035,6 +1239,45 @@ class Gpu {
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap)
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap)
 		return tex
+	}
+
+	// ensure_shadow_map creates the sun's shadow render target (once per size): an rgba8 texture holding the packed
+	// depth, with a depth buffer. null when the browser cannot render into it.
+	ensure_shadow_map(size: number): ShadowMap | null {
+		if (this.shadow !== null && this.shadow.size === size) return this.shadow
+		const gl = this.gl
+		if (this.shadow !== null) {
+			gl.deleteFramebuffer(this.shadow.fb)
+			gl.deleteTexture(this.shadow.tex)
+			gl.deleteRenderbuffer(this.shadow.depth)
+			this.shadow = null
+		}
+		const tex = gl.createTexture()!
+		gl.bindTexture(gl.TEXTURE_2D, tex)
+		gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+		const depth = gl.createRenderbuffer()!
+		gl.bindRenderbuffer(gl.RENDERBUFFER, depth)
+		gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, size, size)
+		gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+		const prev = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
+		const fb = gl.createFramebuffer()!
+		gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
+		gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+		gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth)
+		const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+		gl.bindFramebuffer(gl.FRAMEBUFFER, prev)
+		if (!ok) {
+			gl.deleteFramebuffer(fb)
+			gl.deleteTexture(tex)
+			gl.deleteRenderbuffer(depth)
+			return null
+		}
+		this.shadow = { size, fb, tex, depth }
+		return this.shadow
 	}
 
 	// texture_from_image uploads a decoded image once under `key`.
@@ -1280,6 +1523,10 @@ export class Renderer3D {
 	triangles = 0
 	// background drawn by the 3D pass: clear to the fog color instead of the app's background
 	clear_to_fog = true
+	// the sun's shadow map of this frame (see render_shadow_map): set when it was rendered, read by setup_fs
+	shadow_on = false
+	shadow_vp = Mat4.identity() // world -> shadow map (u, v, depth 0..1)
+	shadow_params = [0, 0, 0, 0] // strength, depth bias, normal offset (meters), 1 / map size
 
 	constructor(db: assets.AssetDatabase) {
 		this.db = db
@@ -1308,6 +1555,12 @@ export class Renderer3D {
 		this.right = inv.axis(0).normalized()
 		this.up = inv.axis(1).normalized()
 		// GL state for the 3D pass (restored for the 2D batcher by gfx.restore_state)
+		this.shadow_on = false
+		try {
+			this.render_shadow_map(fr, cam, width, height)
+		} catch (e) {
+			console.error(`[render3d] shadow map: ${V.as_error(e).message}`)
+		}
 		gl.viewport(0, 0, width, height)
 		gl.disable(gl.SCISSOR_TEST)
 		gl.enable(gl.DEPTH_TEST)
@@ -1345,11 +1598,140 @@ export class Renderer3D {
 			}
 			this.flush_billboards()
 		} finally {
+			this.shadow_on = false
 			gl.disable(gl.DEPTH_TEST)
 			gl.depthMask(true)
 			gl.disable(gl.CULL_FACE)
 			gfx.restore_state()
 		}
+	}
+
+	// render_shadow_map renders the depth of the shadow casters as the sun sees them into the shadow map, before the
+	// main pass (render3d/renderer.v prepare). It leaves the canvas framebuffer bound.
+	render_shadow_map(fr: Lights, cam: Camera3D, width: number, height: number) {
+		const sun = fr.sun
+		if (!fr.has_sun || !sun.shadows || sun.intensity <= 0) return
+		const casters = this.items.filter((it) => it.blend === 'opaque' && this.casts_shadow(it))
+		if (casters.length === 0) return
+		const gpu = this.gpu!
+		const gl = gpu.gl
+		const size = Math.min(4096, Math.max(256, sun.shadow_resolution), gl.getParameter(gl.MAX_TEXTURE_SIZE) as number, gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) as number)
+		const sm = gpu.ensure_shadow_map(size)
+		if (sm === null) return
+		// a sphere around the part of the view frustum that gets shadows, so the map does not turn with the camera
+		const aspect = width / height
+		const near = cam.near
+		const far = Math.max(near + 1, Math.min(cam.far, sun.shadow_distance))
+		const th = Math.tan((cam.fov * Math.PI) / 360)
+		const inv = cam.view.inverse()
+		const corners: Vec3[] = []
+		for (const z of [near, far]) {
+			const hh = z * th
+			const hw = hh * aspect
+			for (const sy of [-1, 1]) for (const sx of [-1, 1]) corners.push(inv.transform_point(vec3(sx * hw, sy * hh, -z)))
+		}
+		let center = vec3(0, 0, 0)
+		for (const c of corners) center = center.op_add(c)
+		center = center.mul(1 / corners.length)
+		let radius = 0
+		for (const c of corners) radius = Math.max(radius, c.distance(center))
+		radius = Math.ceil(radius)
+		const dir = sun.direction.normalized()
+		const back = radius * 2
+		const view = Mat4.look_at(center.op_sub(dir.mul(back)), center, vec3(0, 1, 0))
+		// snap the window to whole texels, so shadow edges do not crawl while the camera moves
+		const texel = (2 * radius) / size
+		const cl = view.transform_point(center)
+		const cx = Math.round(cl.x / texel) * texel
+		const cy = Math.round(cl.y / texel) * texel
+		const zfar = back + radius * 1.2
+		const proj = Mat4.ortho(cx - radius, cx + radius, cy - radius, cy + radius, 0.1, zfar)
+		const light_vp = proj.op_mul(view)
+		// world -> (u, v, depth 0..1)
+		const bias = Mat4.identity()
+		bias.m[0] = 0.5
+		bias.m[5] = 0.5
+		bias.m[10] = 0.5
+		bias.m[12] = 0.5
+		bias.m[13] = 0.5
+		bias.m[14] = 0.5
+		this.shadow_vp = bias.op_mul(light_vp)
+		const strength = Math.min(1, Math.max(0, sun.shadow_strength))
+		const bias_m = Math.max(0, sun.shadow_bias)
+		this.shadow_params = [strength, bias_m / zfar, texel * 1.5, 1 / size]
+		// render the casters' depth
+		const prev_fb = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
+		const prev_clear = gl.getParameter(gl.COLOR_CLEAR_VALUE) as Float32Array
+		gl.activeTexture(gl.TEXTURE3)
+		gl.bindTexture(gl.TEXTURE_2D, gpu.white) // the shadow map must not be bound while it is the target
+		gl.activeTexture(gl.TEXTURE0)
+		gl.bindFramebuffer(gl.FRAMEBUFFER, sm.fb)
+		gl.viewport(0, 0, size, size)
+		gl.disable(gl.SCISSOR_TEST)
+		gl.disable(gl.BLEND)
+		gl.disable(gl.CULL_FACE)
+		gl.enable(gl.DEPTH_TEST)
+		gl.depthFunc(gl.LEQUAL)
+		gl.depthMask(true)
+		gl.colorMask(true, true, true, true)
+		gl.clearColor(1, 1, 1, 1)
+		gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
+		try {
+			for (const it of casters) this.draw_shadow_item(it, light_vp)
+		} finally {
+			gl.bindFramebuffer(gl.FRAMEBUFFER, prev_fb)
+			gl.clearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3])
+		}
+		this.shadow_on = true
+	}
+
+	casts_shadow(it: DrawItem): boolean {
+		if (it.kind === 'mesh') return (it.comp as MeshRenderer3D).cast_shadow
+		if (it.kind === 'skinned') {
+			const c = it.comp as SkinnedModel3D
+			return c.cast_shadow && c.data !== null
+		}
+		return false
+	}
+
+	draw_shadow_item(it: DrawItem, light_vp: Mat4) {
+		const gpu = this.gpu!
+		if (it.kind === 'mesh') {
+			const c = it.comp as MeshRenderer3D
+			if (c.model_data !== null) {
+				const m = c.model_data
+				const key = model_key(m)
+				for (let i = 0; i < m.meshes.length; i++) {
+					const gm = gpu.mesh_for(`${key}:${i}`, m.meshes[i])
+					if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, null)
+				}
+			} else {
+				const gm = this.primitive_mesh(c)
+				if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, null)
+			}
+		} else if (it.kind === 'skinned') {
+			const s = it.comp as SkinnedModel3D
+			const m = s.data!
+			const key = model_key(m)
+			for (let i = 0; i < m.meshes.length; i++) {
+				const gm = gpu.mesh_for(`${key}:${i}`, m.meshes[i])
+				if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, gm.skinned ? s.skin : null)
+			}
+		}
+	}
+
+	draw_shadow_mesh(gm: GpuMesh, world: Mat4, light_vp: Mat4, skin: Mat4[] | null) {
+		if (gm.count === 0) return
+		const gpu = this.gpu!
+		const gl = gpu.gl
+		const skinned = gm.skinned && skin !== null && skin.length > 0
+		const p = skinned ? gpu.shsk_prog! : gpu.sh_prog!
+		gl.useProgram(p.prog)
+		this.bind_mesh(gl, gm)
+		const slots = this.fill_vs(light_vp, world, skin, skinned)
+		gl.uniform4fv(p.vs_params, this.vs.subarray(0, slots * 4))
+		gl.drawElements(gl.TRIANGLES, gm.count, gm.index_type, 0)
+		this.draw_calls++
 	}
 
 	collect(n: core.Node, fr: Lights) {
@@ -1414,6 +1796,11 @@ export class Renderer3D {
 		const fog = env.fog_color
 		this.set_fs(fs_fog, fog.r / 255, fog.g / 255, fog.b / 255, 0)
 		for (let i = 0; i < points.length; i++) this.fs[fs_points * 4 + i] = points[i]
+		if (this.shadow_on) {
+			const sp = this.shadow_params
+			this.set_fs(fs_shadow, sp[0], sp[1], sp[2], sp[3])
+			this.fs.set(this.shadow_vp.m, fs_shadow_vp * 4)
+		}
 	}
 
 	// draw_background: a vertical gradient from the fog color (horizon) to a deeper sky color, behind everything.
@@ -1449,6 +1836,31 @@ export class Renderer3D {
 		return this.gpu!.texture_from_image(`${key}:tex${i}`, m.textures[i].bitmap)
 	}
 
+	// set_material fills the material slot: PBR on/off, factors, and which maps are real.
+	set_material(pbr: boolean, metallic: number, roughness: number, has_normal: boolean, has_mr: boolean, receive: boolean, normal_strength: number) {
+		let flags = 0
+		if (pbr) flags |= mat_pbr
+		if (has_normal) flags |= mat_normal_map
+		if (has_mr && pbr) flags |= mat_mr_map
+		if (receive) flags |= mat_receive
+		this.set_fs(fs_material, metallic, roughness, flags, normal_strength)
+	}
+
+	// primitive_mesh: the GPU mesh of a built-in shape (uploaded on first use).
+	primitive_mesh(c: MeshRenderer3D): GpuMesh | null {
+		const gpu = this.gpu!
+		if (c.mesh === 'grid') {
+			const cells = c.grid_cells > 0 ? c.grid_cells : 1
+			const key = `prim:grid:${cells}`
+			return gpu.meshes.get(key) ?? gpu.mesh_for(key, model3d.grid(1, cells))
+		}
+		const key = `prim:${c.mesh}`
+		const cached = gpu.meshes.get(key)
+		if (cached) return cached
+		const md = model3d.primitive(c.mesh)
+		return md === null ? null : gpu.mesh_for(key, md)
+	}
+
 	draw_mesh_renderer(c: MeshRenderer3D, world: Mat4) {
 		const gpu = this.gpu!
 		const blend = blend_from(c.blend)
@@ -1457,6 +1869,8 @@ export class Renderer3D {
 		this.set_fs(fs_uv, c.uv_scale.x, c.uv_scale.y, c.uv_offset.x, c.uv_offset.y)
 		this.fs[fs_fog * 4 + 3] = c.unlit ? 1 : 0
 		const user_tex = this.texture_image(c.texture) ?? gpu.pattern(c.pattern)
+		const user_nrm = this.texture_image(c.normal_map)
+		const user_mr = this.texture_image(c.metal_rough_map)
 		const tint = c.color
 		if (c.model_data !== null) {
 			const m = c.model_data
@@ -1466,32 +1880,22 @@ export class Renderer3D {
 				const gm = gpu.mesh_for(`${key}:${i}`, me)
 				if (gm === null) continue
 				const img = c.texture.is_set() ? user_tex : this.model_texture(m, key, me.texture) ?? user_tex
+				const model_nrm = this.model_texture(m, key, me.normal_texture)
+				const model_mr = this.model_texture(m, key, me.mr_texture)
+				const nrm = user_nrm ?? model_nrm
+				const mr = user_mr ?? model_mr
+				this.set_material(c.pbr, me.metallic, me.roughness, nrm !== null, mr !== null, c.receive_shadow, c.normal_strength)
 				const mc = me.color
 				this.set_fs(fs_tint, (tint.r / 255) * (mc.r / 255), (tint.g / 255) * (mc.g / 255), (tint.b / 255) * (mc.b / 255), tint.a / 255)
-				this.draw_gpu_mesh(gm, img, world, blend, !c.double_sided, null)
+				this.draw_gpu_mesh(gm, img, nrm, mr, world, blend, !c.double_sided, null)
 			}
 		} else {
-			let key = `prim:${c.mesh}`
-			let gm = gpu.meshes.get(key) ?? null
-			if (gm === null) {
-				let md: model3d.MeshData | null
-				if (c.mesh === 'grid') {
-					const cells = c.grid_cells > 0 ? c.grid_cells : 1
-					key = `prim:grid:${cells}`
-					gm = gpu.meshes.get(key) ?? null
-					md = gm === null ? model3d.grid(1, cells) : null
-				} else {
-					md = model3d.primitive(c.mesh)
-				}
-				if (gm === null) {
-					if (md === null) return
-					gm = gpu.mesh_for(key, md)
-				}
-			}
+			const gm = this.primitive_mesh(c)
 			if (gm === null) return
 			this.set_fs_color(fs_tint, tint, 1)
+			this.set_material(c.pbr, c.metallic, c.roughness, user_nrm !== null, user_mr !== null, c.receive_shadow, c.normal_strength)
 			const flat = c.mesh === 'plane' || c.mesh === 'grid' || c.mesh === 'disc'
-			this.draw_gpu_mesh(gm, user_tex, world, blend, !c.double_sided && !flat, null)
+			this.draw_gpu_mesh(gm, user_tex, user_nrm, user_mr, world, blend, !c.double_sided && !flat, null)
 		}
 		this.fs[fs_fog * 4 + 3] = 0
 	}
@@ -1511,9 +1915,12 @@ export class Renderer3D {
 			const gm = gpu.mesh_for(`${key}:${i}`, me)
 			if (gm === null) continue
 			const img = this.model_texture(m, key, me.texture) ?? gpu.white!
+			const nrm = this.model_texture(m, key, me.normal_texture)
+			const mr = this.model_texture(m, key, me.mr_texture)
+			this.set_material(s.pbr, me.metallic, me.roughness, nrm !== null, mr !== null, s.receive_shadow, s.normal_strength)
 			const mc = me.color
 			this.set_fs(fs_tint, (tint.r / 255) * (mc.r / 255), (tint.g / 255) * (mc.g / 255), (tint.b / 255) * (mc.b / 255), tint.a / 255)
-			this.draw_gpu_mesh(gm, img, world, 'opaque', false, gm.skinned ? s.skin : null)
+			this.draw_gpu_mesh(gm, img, nrm, mr, world, 'opaque', false, gm.skinned ? s.skin : null)
 		}
 	}
 
@@ -1530,16 +1937,8 @@ export class Renderer3D {
 		}
 	}
 
-	draw_gpu_mesh(gm: GpuMesh, img: WebGLTexture, world: Mat4, blend: Blend, cull: boolean, skin: Mat4[] | null) {
-		if (gm.count === 0) return
-		const gpu = this.gpu!
-		const gl = gpu.gl
-		const skinned = gm.skinned && skin !== null && skin.length > 0
-		const p = skinned ? gpu.skin_prog! : gpu.mesh_prog!
-		gl.useProgram(p.prog)
-		this.apply_blend(gl, blend)
-		if (cull) gl.enable(gl.CULL_FACE)
-		else gl.disable(gl.CULL_FACE)
+	// bind_mesh binds a mesh's buffers and its vertex layout (64-byte vertices).
+	bind_mesh(gl: WebGLRenderingContext, gm: GpuMesh) {
 		gl.bindBuffer(gl.ARRAY_BUFFER, gm.vbuf)
 		const stride = 64
 		gl.enableVertexAttribArray(0)
@@ -1553,26 +1952,53 @@ export class Renderer3D {
 		gl.enableVertexAttribArray(4)
 		gl.vertexAttribPointer(4, 4, gl.FLOAT, false, stride, 48)
 		gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, gm.ibuf)
-		gl.bindTexture(gl.TEXTURE_2D, img)
+	}
+
+	// fill_vs writes the vertex shader's uniforms into `vs` (view-projection, model matrix and, when skinned, the
+	// bone matrices) and returns how many vec4 slots are used.
+	fill_vs(vp: Mat4, world: Mat4, skin: Mat4[] | null, skinned: boolean): number {
 		const vs = this.vs
-		vs.set(this.vp.m, 0)
+		vs.set(vp.m, 0)
 		vs.set(world.m, 16)
-		let slots = vs_static_slots
-		if (skinned) {
-			slots = vs_skinned_slots
-			const n = Math.min(skin!.length, max_bones)
-			for (let bi = 0; bi < n; bi++) {
-				const m = skin![bi].m
-				const o = (vs_bones + bi * 3) * 4
-				for (let row = 0; row < 3; row++) {
-					vs[o + row * 4] = m[row]
-					vs[o + row * 4 + 1] = m[4 + row]
-					vs[o + row * 4 + 2] = m[8 + row]
-					vs[o + row * 4 + 3] = m[12 + row]
-				}
+		if (!skinned) return vs_static_slots
+		const n = Math.min(skin!.length, max_bones)
+		for (let bi = 0; bi < n; bi++) {
+			const m = skin![bi].m
+			const o = (vs_bones + bi * 3) * 4
+			for (let row = 0; row < 3; row++) {
+				vs[o + row * 4] = m[row]
+				vs[o + row * 4 + 1] = m[4 + row]
+				vs[o + row * 4 + 2] = m[8 + row]
+				vs[o + row * 4 + 3] = m[12 + row]
 			}
 		}
-		gl.uniform4fv(p.vs_params, vs.subarray(0, slots * 4))
+		return vs_skinned_slots
+	}
+
+	// draw_gpu_mesh draws one mesh with its base color texture, its normal and metallic-roughness maps (null = none)
+	// and, when this frame has one, the sun's shadow map.
+	draw_gpu_mesh(gm: GpuMesh, img: WebGLTexture, nrm: WebGLTexture | null, mr: WebGLTexture | null, world: Mat4, blend: Blend, cull: boolean, skin: Mat4[] | null) {
+		if (gm.count === 0) return
+		const gpu = this.gpu!
+		const gl = gpu.gl
+		const skinned = gm.skinned && skin !== null && skin.length > 0
+		const p = skinned ? gpu.skin_prog! : gpu.mesh_prog!
+		gl.useProgram(p.prog)
+		this.apply_blend(gl, blend)
+		if (cull) gl.enable(gl.CULL_FACE)
+		else gl.disable(gl.CULL_FACE)
+		this.bind_mesh(gl, gm)
+		const white = gpu.white!
+		gl.activeTexture(gl.TEXTURE1)
+		gl.bindTexture(gl.TEXTURE_2D, nrm ?? white)
+		gl.activeTexture(gl.TEXTURE2)
+		gl.bindTexture(gl.TEXTURE_2D, mr ?? white)
+		gl.activeTexture(gl.TEXTURE3)
+		gl.bindTexture(gl.TEXTURE_2D, this.shadow_on && gpu.shadow !== null ? gpu.shadow.tex : white)
+		gl.activeTexture(gl.TEXTURE0)
+		gl.bindTexture(gl.TEXTURE_2D, img)
+		const slots = this.fill_vs(this.vp, world, skin, skinned)
+		gl.uniform4fv(p.vs_params, this.vs.subarray(0, slots * 4))
 		gl.uniform4fv(p.fs_params, this.fs)
 		gl.drawElements(gl.TRIANGLES, gm.count, gm.index_type, 0)
 		this.draw_calls++
@@ -1597,6 +2023,7 @@ export class Renderer3D {
 	}
 
 	add_shadow(it: DrawItem) {
+		if (this.shadow_on) return // the sun's shadow map replaces the blob shadows
 		let size = 0
 		if (it.kind === 'mesh') {
 			const c = it.comp as MeshRenderer3D

@@ -22,6 +22,12 @@ export class MeshData {
 	indices: number[] = [] // three per triangle, counter-clockwise = front
 	texture = -1 // index into Model.textures for the base color, -1 = none
 	color: Color = core.white.clone() // material base color
+	// PBR material: indices into Model.textures for the tangent-space normal map and the metallic-roughness map
+	// (glTF layout: green = roughness, blue = metallic), -1 = none, and the factors that scale them.
+	normal_texture = -1
+	mr_texture = -1
+	metallic = 0
+	roughness = 0.6
 
 	vertex_count(): number {
 		return Math.trunc(this.positions.length / 3)

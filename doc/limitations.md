@@ -50,6 +50,7 @@ This page lists what is not available yet, collected from the individual guides.
 
 - Not translated: concurrency, C interop, compile-time reflection, `$embed_file`, `asm`, `goto`.
 - Missing: 2D lighting, tile terrains and collisions, `Animator`, newer Camera fields and `Parallax`, path finding and AI, newer particle fields, physics joints and continuous collision.
+- 3D models: only binary FBX is read; glTF/GLB models are desktop only for now.
 - Numbers are JavaScript doubles: `i64` and `u64` lose precision above 2^53.
 
 ## Web (Emscripten)

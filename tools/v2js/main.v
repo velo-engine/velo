@@ -50,7 +50,7 @@ fn main() {
 	if dir == '' || out_dir == '' {
 		fail(usage)
 	}
-	project_dir := os.real_path(dir)
+	project_dir := os.real_path(dir).replace('\\', '/') // forward slashes, like the parsed files' paths
 	if !os.is_dir(project_dir) {
 		fail('"${dir}" is not a directory')
 	}

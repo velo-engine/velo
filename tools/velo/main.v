@@ -287,6 +287,10 @@ fn shell_quote(s string) string {
 		|| it in [`-`, `_`, `.`, `/`, `=`, `:`, `,`, `@`, `+`]) {
 		return s
 	}
+	$if windows {
+		// cmd.exe does not know single quotes: they would reach the program as part of the argument
+		return '"' + s.replace('"', '\\"') + '"'
+	}
 	return "'" + s.replace("'", "'\\''") + "'"
 }
 

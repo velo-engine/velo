@@ -290,6 +290,17 @@ export class Mat4 {
 		r.m[14] = (2 * far * near) / (near - far)
 		return r
 	}
+	// ortho: a right-handed orthographic projection with depth mapped to -1..1.
+	static ortho(left: number, right: number, bottom: number, top: number, near: number, far: number): Mat4 {
+		const r = Mat4.identity()
+		r.m[0] = 2 / (right - left)
+		r.m[5] = 2 / (top - bottom)
+		r.m[10] = -2 / (far - near)
+		r.m[12] = -(right + left) / (right - left)
+		r.m[13] = -(top + bottom) / (top - bottom)
+		r.m[14] = -(far + near) / (far - near)
+		return r
+	}
 	// look_at: the view matrix of a camera at `eye` looking at `target`.
 	static look_at(eye: Vec3, target: Vec3, up: Vec3): Mat4 {
 		const f = target.op_sub(eye).normalized()

@@ -546,7 +546,7 @@ fn (g &Gen) receiver_generic_names(t ast.Type) []string {
 fn module_files(files []&ast.File, project_dir string) map[string][]&ast.File {
 	mut out := map[string][]&ast.File{}
 	for f in files {
-		if !os.real_path(f.path).starts_with(project_dir + '/') {
+		if !os.real_path(f.path).replace('\\', '/').starts_with(project_dir + '/') {
 			continue
 		}
 		if f.mod.name !in out {
