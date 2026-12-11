@@ -29,9 +29,17 @@ mut:
 	shadow_on     bool
 	shadow_vp     core.Mat4 // world -> shadow map (u, v, depth 0..1)
 	shadow_params [4]f32    // strength, depth bias, normal offset (meters), 1 / map size
+	sky           &Skybox3D = unsafe { nil } // the first active Skybox3D of this frame
 pub mut:
 	draw_calls int
 	triangles  int
+	// Shadow map pass of the same frame (counted apart from draw_calls / triangles).
+	shadow_draw_calls int
+	shadow_triangles  int
+	shadow_casters    int
+	// Meshes and skinned models outside the camera's view are skipped (see culling.v); `culled` counts them.
+	culling bool = true
+	culled  int
 	// Background drawn by the 3D pass: clear to the fog color instead of the app's background.
 	clear_to_fog bool = true
 }
@@ -41,6 +49,7 @@ enum ItemKind {
 	skinned
 	particles
 	trail
+	terrain
 }
 
 struct DrawItem {
@@ -83,11 +92,15 @@ pub:
 // frame has no real shadows.
 pub fn (mut r Renderer3D) prepare(scene &core.Scene, width int, height int) {
 	r.shadow_on = false
+	r.shadow_draw_calls = 0
+	r.shadow_triangles = 0
+	r.shadow_casters = 0
 	if scene == unsafe { nil } || width <= 0 || height <= 0 {
 		return
 	}
 	r.items.clear()
 	r.cam = unsafe { nil }
+	r.sky = unsafe { nil }
 	mut fr := Lights{
 		sun: DirectionalLight3D{
 			intensity: 0
@@ -160,6 +173,13 @@ pub fn (mut r Renderer3D) prepare(scene &core.Scene, width int, height int) {
 		proj = fix * proj
 	}
 	light_vp := proj * view
+	// only the casters that can land in the map's window (the rest of the world is far from the camera)
+	if r.culling {
+		vf := frustum_of(cam.projection * cam.view)
+		casters = casters.filter(in_shadow_window(it, view, cx, cy, radius)
+			&& casts_into_view(it, &vf, dir))
+	}
+	r.shadow_casters = casters.len
 	// world -> (u, v, depth): the texture's v runs the other way on Metal, and its depth is already 0..1
 	mut bias := core.Mat4.identity()
 	bias.m[0] = 0.5
@@ -210,6 +230,10 @@ fn (r &Renderer3D) casts_shadow(it DrawItem) bool {
 			c := unsafe { &SkinnedModel3D(it.comp) }
 			return c.cast_shadow && c.data != unsafe { nil }
 		}
+		.terrain {
+			c := unsafe { &Terrain3D(it.comp) }
+			return c.cast_shadow
+		}
 		else {
 			return false
 		}
@@ -244,6 +268,11 @@ fn (mut r Renderer3D) draw_shadow_item(it DrawItem, light_vp core.Mat4) {
 				})
 			}
 		}
+		.terrain {
+			t := unsafe { &Terrain3D(it.comp) }
+			gm := r.gpu.mesh_for('terrain:${voidptr(t.model)}', &t.model.meshes[0])
+			r.draw_shadow_mesh(gm, terrain_world(it.world), light_vp, []core.Mat4{})
+		}
 		else {}
 	}
 }
@@ -264,6 +293,8 @@ fn (mut r Renderer3D) draw_shadow_mesh(gm GpuMesh, world core.Mat4, light_vp cor
 		size: usize(vs.len * 4)
 	})
 	gfx.draw(0, gm.count, 1)
+	r.shadow_draw_calls++
+	r.shadow_triangles += gm.count / 3
 }
 
 // draw renders the scene's 3D world into the current pass, `width` x `height` pixels.
@@ -286,6 +317,7 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 	}
 	r.items.clear()
 	r.cam = unsafe { nil }
+	r.sky = unsafe { nil }
 	mut fr := Lights{
 		sun: DirectionalLight3D{
 			intensity: 0
@@ -316,6 +348,7 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 		proj = fix * proj
 	}
 	r.vp = proj * cam.view
+	r.culled = r.cull_to_view(cam.projection * cam.view)
 	for i, it in r.items {
 		r.items[i] = DrawItem{
 			...it
@@ -327,13 +360,17 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 	r.up = inv.axis(1).normalized()
 	gfx.apply_viewport(opts.x, opts.y, width, height, true)
 	gfx.apply_scissor_rect(opts.x, opts.y, width, height, true)
-	if r.clear_to_fog {
-		r.draw_background(env)
-	}
 	r.setup_fs(env, sun, has_sun, points)
+	if r.clear_to_fog {
+		if r.sky != unsafe { nil } {
+			r.draw_sky(sun.direction.normalized().neg())
+		} else {
+			r.draw_background(env)
+		}
+	}
 	// opaque first, then the blob shadows, then transparent things far to near
 	for it in r.items {
-		if it.blend == .opaque && (it.kind == .mesh || it.kind == .skinned) {
+		if it.blend == .opaque && (it.kind == .mesh || it.kind == .skinned || it.kind == .terrain) {
 			r.draw_item(it)
 		}
 	}
@@ -346,7 +383,8 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 		r.add_grid(if opts.grid_step > 0 { opts.grid_step } else { f32(1) })
 	}
 	r.flush_billboards()
-	mut trans := r.items.filter(it.blend != .opaque || it.kind == .particles || it.kind == .trail)
+	mut trans := r.items.filter(it.kind != .terrain
+		&& (it.blend != .opaque || it.kind == .particles || it.kind == .trail))
 	trans.sort(a.dist > b.dist)
 	for it in trans {
 		match it.kind {
@@ -360,6 +398,7 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 			.trail {
 				r.add_trail(it)
 			}
+			.terrain {}
 		}
 	}
 	r.flush_billboards()
@@ -490,6 +529,19 @@ fn (mut r Renderer3D) collect(n &core.Node, mut fr Lights) {
 				world)
 		}
 	}
+	for c in n.get_components[Terrain3D]() {
+		if c.enabled && c.model != unsafe { nil } {
+			r.add_item(.terrain, .opaque, n, c, world)
+		}
+	}
+	if r.sky == unsafe { nil } {
+		for c in n.get_components[Skybox3D]() {
+			if c.enabled {
+				r.sky = unsafe { c }
+				break
+			}
+		}
+	}
 	for c in n.get_components[Trail3D]() {
 		if c.enabled {
 			r.add_item(.trail, if c.additive { Blend.additive } else { Blend.alpha }, n, c, world)
@@ -577,6 +629,10 @@ fn (mut r Renderer3D) draw_item(it DrawItem) {
 		.skinned {
 			mut s := unsafe { &SkinnedModel3D(it.comp) }
 			r.draw_skinned(mut s, it.world)
+		}
+		.terrain {
+			mut t := unsafe { &Terrain3D(it.comp) }
+			r.draw_terrain(mut t, it.world)
 		}
 		else {}
 	}
@@ -938,4 +994,70 @@ fn (mut r Renderer3D) draw_bb_vertices(verts []BVertex, img gfx.Image, blend Ble
 	gfx.draw(0, quads * 6, 1)
 	r.draw_calls++
 	r.triangles += quads * 2
+}
+
+// ---------- Terrain and sky ----------
+
+// terrain_world: a terrain sits at its node's position (its rotation and scale are not used, so height_at agrees).
+fn terrain_world(world core.Mat4) core.Mat4 {
+	return core.Mat4.translation(world.translation_part())
+}
+
+fn (mut r Renderer3D) draw_terrain(mut t Terrain3D, world core.Mat4) {
+	if t.model == unsafe { nil } || t.model.meshes.len == 0 {
+		return
+	}
+	key := 'terrain:${voidptr(t)}'
+	gm := r.gpu.mesh_for('terrain:${voidptr(t.model)}', &t.model.meshes[0])
+	splat := r.gpu.versioned_texture('${key}:splat', t.version, t.splat, t.splat_size, t.splat_size)
+	atlas := r.gpu.versioned_texture('${key}:layers', t.layers_sig(), []u8{}, 0, 0, fn [t] () ([]u8, int, int) {
+		return t.layer_atlas(256), 512, 512
+	})
+	tint := color4(t.tint, 1)
+	r.set_fs(fs_tint, tint)
+	r.set_fs(fs_emissive, [f32(0), 0, 0, 0]!)
+	r.set_fs(fs_uv, [f32(1), 1, 0, 0]!)
+	r.fs[fs_fog * 4 + 3] = 0
+	mut flags := mat_splat
+	if t.receive_shadow {
+		flags |= mat_receive
+	}
+	r.set_fs(fs_material, [t.tile, 1, f32(flags), 0]!)
+	r.draw_gpu_mesh(gm, splat, Maps{atlas, r.gpu.white}, terrain_world(world), .opaque, true,
+		[]core.Mat4{})
+}
+
+// layers_sig: a number that changes when the terrain's layer images or colors change.
+fn (t &Terrain3D) layers_sig() int {
+	s := '${t.layer0.id}|${t.layer1.id}|${t.layer2.id}|${t.layer3.id}|${t.color0}${t.color1}${t.color2}${t.color3}'
+	return int(s.hash())
+}
+
+// draw_sky: the Skybox3D as a big sphere around the eye, unlit and unfogged, before everything else.
+fn (mut r Renderer3D) draw_sky(toward_sun core.Vec3) {
+	mut sky := r.sky
+	mut img := r.texture_image(sky.texture) or {
+		px, w, h := sky.procedural_pixels(toward_sun)
+		r.gpu.versioned_texture('sky:${voidptr(sky)}', sky.version, px, w, h)
+	}
+	if !sky.texture.is_set() {
+		px, w, h := sky.procedural_pixels(toward_sun)
+		img = r.gpu.versioned_texture('sky:${voidptr(sky)}', sky.version, px, w, h)
+	}
+	key := 'prim:skysphere'
+	mut md := model3d.MeshData{}
+	if key !in r.gpu.meshes {
+		md = model3d.sphere(1, 48, 24)
+	}
+	gm := r.gpu.mesh_for(key, &md)
+	radius := r.cam.far * 0.9
+	world := core.Mat4.trs(r.cam.eye, core.Quat.yaw(sky.rotation), core.vec3(radius, radius, radius))
+	k := if sky.brightness > 0 { sky.brightness } else { f32(1) }
+	r.set_fs(fs_tint, color4(sky.tint, k))
+	r.set_fs(fs_emissive, [f32(0), 0, 0, 0]!)
+	r.set_fs(fs_uv, [f32(1), 1, 0, 0]!)
+	r.set_fs(fs_material, [f32(0), 1, 0, 0]!)
+	r.fs[fs_fog * 4 + 3] = 1 // unlit: no light, no fog
+	r.draw_gpu_mesh(gm, img, Maps{r.gpu.white, r.gpu.white}, world, .opaque, false, []core.Mat4{})
+	r.fs[fs_fog * 4 + 3] = 0
 }

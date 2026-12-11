@@ -80,6 +80,23 @@ pub fn (mut p Particles3D) emit(n int) {
 	}
 }
 
+// emit_at spawns `n` particles at a world position (one emitter node serves every hit, explosion or pickup of
+// its kind). `dir` (optional) replaces `direction` for this burst. Needs `local = false` (the default).
+pub fn (mut p Particles3D) emit_at(pos core.Vec3, n int, dir ...core.Vec3) {
+	saved := p.direction
+	if dir.len > 0 && dir[0].length() > 0.0001 {
+		p.direction = dir[0]
+	}
+	p.origin = core.Mat4.translation(pos)
+	for _ in 0 .. n {
+		if p.particles.len >= p.max_particles {
+			break
+		}
+		p.particles << p.new_particle()
+	}
+	p.direction = saved
+}
+
 fn rnd() f32 {
 	return rand.f32()
 }

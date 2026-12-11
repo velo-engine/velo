@@ -58,8 +58,20 @@ node Main {
 | `MeshRenderer3D` | A built-in shape (`cube`, `sphere`, `cylinder`, `cone`, `capsule`, `plane`, `torus`, `ring`, `disc`, `grid`) or a model. Fields: `texture` or a built-in `pattern`, `color`, `emissive`, `rim`, `blend` (`opaque`, `alpha`, `additive`), `unlit`, `uv_scale`, `uv_scroll`, `shadow` (blob), `cast_shadow`, `receive_shadow`, and the material fields `pbr`, `metallic`, `roughness`, `normal_map`, `metal_rough_map`, `normal_strength`. |
 | `SkinnedModel3D` | An animated model. Fields: `clip`, `speed`, `looping`, `in_place` (drops the clip's root motion), `fade` (cross-fade on `play(name)`), `color`, `emissive`, `rim`, `cast_shadow`, `receive_shadow`, `pbr`, `normal_strength`. Methods: `hit_flash()`, `bone_world(name)`. |
 | `BoneAttach3D` | Keeps a child node at a bone (weapons, hand effects) |
-| `Particles3D` | Camera-facing particles. Presets: `fire`, `smoke`, `sparkle`, `magic`, `dust`, `explosion`, `fireflies`, `portal`, `snow`, `rain`, `heal`, `embers`. Every field can also be set by hand. `emit(n)` makes bursts. |
+| `Particles3D` | Camera-facing particles. Presets: `fire`, `smoke`, `sparkle`, `magic`, `dust`, `explosion`, `fireflies`, `portal`, `snow`, `rain`, `heal`, `embers`. Every field can also be set by hand. `emit(n)` makes bursts at the node; `emit_at(pos, n, dir)` bursts at a world position, optionally pushed along `dir` (one emitter can serve every hit spark in a scene). |
 | `Trail3D` | A ribbon left behind a moving node (dashes, swords, missiles) |
+| `Terrain3D` | A heightmap ground: `size`, `resolution`, `height`, and a noise `seed`/`frequency`/`octaves` (or a grayscale `heightmap`). `flat_radius`/`flat_blend`/`flat_height` level a spot for a town. Up to four layers (`layer0`..`layer3` textures or `color0`..`color3`, repeated `tile` times) are mixed by a splat map: sand below `sand_level`, rock on slopes steeper than `rock_slope`, dirt by noise (`dirt_amount`). Methods: `height_at(x, z)`, `normal_at(x, z)`, `paint(x, z, radius, layer, strength)` and `paint_line(...)` for roads, `build()` after changing fields. Casts and receives shadows. |
+| `Skybox3D` | The background sky: an equirectangular `texture` (2:1 panorama), or a procedural sky from `top`, `horizon`, `bottom`, a sun disk (`sun_size`, `sun_color`, placed by the scene's sun) and `clouds`. `rotation`, `brightness`, `tint`. Replaces the gradient of `Environment3D`; fog still applies to the scene. |
+
+## Terrain and sky
+
+```
+Node "Sky" { Skybox3D { top = [70, 130, 220]  horizon = [190, 220, 245]  clouds = 0.5 } }
+Node "Ground" { Terrain3D { size = 250  resolution = 160  height = 9  seed = 7  flat_radius = 16  tile = 70
+  layer0 = @asset("…grass")  layer1 = @asset("…dirt")  layer2 = @asset("…rock")  layer3 = @asset("…sand") } }
+```
+
+Keep characters on the ground with `terrain.height_at(x, z)`. Paint roads at start-up with `paint_line(x0, z0, x1, z1, 2.5, 1, 1)` (layer 1 = dirt).
 
 ## Shadows, normal maps and PBR
 

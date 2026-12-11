@@ -90,6 +90,7 @@ mut:
 	shadow    ShadowMap
 	meshes    map[string]GpuMesh
 	textures  map[string]GpuTexture
+	versions  map[string]int // versioned_texture: the version each key was made from
 	white     gfx.Image
 	bb_vbuf   gfx.Buffer
 	bb_ibuf   gfx.Buffer
@@ -445,6 +446,34 @@ fn (mut g Gpu) texture_from_bytes(key string, bytes []u8) ?GpuTexture {
 	render.free_decoded(img)
 	g.textures[key] = t
 	return t
+}
+
+// versioned_texture: a texture made from pixels that change now and then (terrain splat maps, painted skies):
+// uploaded again, and the old image freed, when `version` changes. `make` (optional) builds the pixels lazily.
+fn (mut g Gpu) versioned_texture(key string, version int, px []u8, w int, h int, make ...fn () ([]u8, int, int)) gfx.Image {
+	if t := g.textures[key] {
+		if g.versions[key] == version && t.w > 0 {
+			return t.img
+		}
+		if t.w > 0 {
+			gfx.destroy_image(t.img)
+		}
+	}
+	mut data, mut dw, mut dh := px.clone(), w, h
+	if make.len > 0 {
+		data, dw, dh = make[0]()
+	}
+	if dw <= 0 || dh <= 0 || data.len < dw * dh * 4 {
+		return g.white
+	}
+	t := GpuTexture{
+		img: make_rgba_image(data, dw, dh)
+		w:   dw
+		h:   dh
+	}
+	g.textures[key] = t
+	g.versions[key] = version
+	return t.img
 }
 
 fn (mut g Gpu) texture_from_pixels(key string, px []u8, w int, h int) GpuTexture {

@@ -44,6 +44,7 @@ const mat_pbr = 1
 const mat_normal_map = 2
 const mat_mr_map = 4
 const mat_receive = 8
+const mat_splat = 16 // terrain: the base texture is a splat map, the normal-map slot a 2x2 atlas of 4 layers
 
 enum Lang {
 	glsl410
@@ -186,7 +187,16 @@ vec3 pbr_brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec
 // the lighting, shared by both languages (P = fs params array, T = sampled texel, W = world position, N = normal,
 // UV = texture coordinates; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
 const light_body = '
-		vec4 base = T * P[${fs_tint}];
+		vec4 tx = T;
+		int mflags = int(P[${fs_material}].z + 0.5);
+		if ((mflags & ${mat_splat}) != 0) {
+			// terrain: T holds the weights of 4 layers; each layer is a quadrant of the atlas, tiled P[material].x times
+			vec4 sw = T / max(dot(T, vec4(1.0)), 0.001);
+			vec2 lf = fract(UV * P[${fs_material}].x) * 0.49 + 0.005;
+			tx = TEX_N(lf) * sw.r + TEX_N(lf + vec2(0.5, 0.0)) * sw.g + TEX_N(lf + vec2(0.0, 0.5)) * sw.b + TEX_N(lf + vec2(0.5, 0.5)) * sw.a;
+			tx.a = 1.0;
+		}
+		vec4 base = tx * P[${fs_tint}];
 		vec3 col;
 		if (P[${fs_fog}].w > 0.5) {
 			col = base.rgb + P[${fs_emissive}].rgb;

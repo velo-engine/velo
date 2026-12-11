@@ -16,6 +16,8 @@ pub fn register_builtins(mut r serialize.Registry) {
 	r.register[BoneAttach3D]()
 	r.register[Particles3D]()
 	r.register[Trail3D]()
+	r.register[Terrain3D]()
+	r.register[Skybox3D]()
 }
 
 // install adds 3D to a game: registers the components and draws the 3D world every frame.
