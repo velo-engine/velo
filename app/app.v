@@ -79,7 +79,7 @@ mut:
 	fade           SceneFade
 	preload        Preloader
 	mode           core.ScaleMode
-	last_ticks     i64
+	last_ticks     u64 // time.sys_mono_now(), nanoseconds
 	reload_timer   f32
 	fps            f32
 	safe_timer     f32
@@ -229,16 +229,28 @@ fn on_init(mut a App) {
 		eprintln('[velo] scene load error: ${err}')
 		exit(1)
 	}
-	a.last_ticks = time.ticks()
+	a.last_ticks = time.sys_mono_now()
+}
+
+// frame_dt: the seconds this frame advances the game. time.ticks() counts whole milliseconds, so at 60 Hz it
+// jumped between 16 and 17 ms and moving things shook a little; the monotonic clock is read in nanoseconds
+// instead. sokol keeps a filtered average of the display's frame time (it drops outliers), which is steadier
+// still: use it while the measured frame is close to it, the measured time for a real hitch (so the game does
+// not slow down during a stall), and never more than 0.1 s (after dragging the window / a breakpoint).
+fn (mut a App) frame_dt() f32 {
+	now := time.sys_mono_now()
+	raw := f64(now - a.last_ticks) / 1e9
+	a.last_ticks = now
+	avg := sapp.frame_duration()
+	mut dt := if avg > 0 && raw < avg * 1.5 && raw > avg * 0.5 { avg } else { raw }
+	if dt > 0.1 {
+		dt = 0.1
+	}
+	return f32(dt)
 }
 
 fn on_frame(mut a App) {
-	now := time.ticks()
-	mut dt := f32(now - a.last_ticks) / 1000.0
-	a.last_ticks = now
-	if dt > 0.1 {
-		dt = 0.1 // avoid a big "jump" after dragging the window / debugging
-	}
+	dt := a.frame_dt()
 	if dt > 0 {
 		a.fps = a.fps * 0.95 + (1.0 / dt) * 0.05
 	}
