@@ -362,6 +362,13 @@ fn (b IosBuild) bundle(app string, gen []GenFile, mut opt AssetOptimizer) {
 		os.cp(opt.shipped(os.join_path(p.assets_dir(), rel)), dst) or { fail(err.msg()) }
 	}
 	copy_gen_files(gen, assets)
+	// The privacy manifest of the project (required by the App Store) goes at the root of the bundle.
+	manifest := os.join_path(p.dir, 'ios', 'PrivacyInfo.xcprivacy')
+	bundled := os.join_path(app, 'PrivacyInfo.xcprivacy')
+	os.rm(bundled) or {}
+	if os.is_file(manifest) {
+		os.cp(manifest, bundled) or { fail(err.msg()) }
+	}
 	plist := os.join_path(app, 'Info.plist')
 	os.write_file(plist, b.info_plist()) or { fail(err.msg()) }
 	if p.icon != '' {
