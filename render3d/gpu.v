@@ -148,18 +148,24 @@ fn (mut g Gpu) init() bool {
 		g.failed = true
 		return false
 	}
+	// trilinear between the mipmap levels; the mesh sampler also filters anisotropically (sharp ground toward the
+	// horizon), sokol clamps the 4 to what the device offers
 	mut sd := gfx.SamplerDesc{
-		min_filter: .linear
-		mag_filter: .linear
-		wrap_u:     .repeat
-		wrap_v:     .repeat
+		min_filter:     .linear
+		mag_filter:     .linear
+		mipmap_filter:  .linear
+		wrap_u:         .repeat
+		wrap_v:         .repeat
+		max_anisotropy: 4
 	}
 	g.smp = gfx.make_sampler(&sd)
 	sd.wrap_u = .clamp_to_edge
 	sd.wrap_v = .clamp_to_edge
+	sd.max_anisotropy = 1
 	g.smp_clamp = gfx.make_sampler(&sd)
 	sd.min_filter = .nearest
 	sd.mag_filter = .nearest
+	sd.mipmap_filter = .nearest
 	g.smp_near = gfx.make_sampler(&sd)
 	g.white = make_rgba_image([u8(255), 255, 255, 255], 1, 1)
 	// billboards: a stream vertex buffer + a static quad index buffer
@@ -336,17 +342,61 @@ fn (mut g Gpu) ensure_shadow_map(size int) bool {
 }
 
 fn make_rgba_image(px []u8, w int, h int) gfx.Image {
+	return make_rgba_image_mips(px, w, h, max_mip_levels)
+}
+
+// max_mip_levels: sokol's limit on the levels of an image (SG_MAX_MIPMAPS).
+const max_mip_levels = 16
+
+// make_rgba_image_mips uploads the image with its mipmap chain (each level half the size of the one before, a 2x2
+// box filter, down to 1x1 or `levels` levels in all; 1 = no mipmaps). Without mipmaps, a texture seen far away or
+// at a grazing angle (the ground) skips most of its texels and sparkles while the camera moves.
+fn make_rgba_image_mips(px []u8, w int, h int, levels int) gfx.Image {
+	mut chain := [px]
+	mut cw, mut ch := w, h
+	for chain.len < math.min(levels, max_mip_levels) && (cw > 1 || ch > 1) {
+		next, nw, nh := downsample_rgba(chain.last(), cw, ch)
+		chain << next
+		cw, ch = nw, nh
+	}
 	mut d := gfx.ImageDesc{
 		width:        w
 		height:       h
+		num_mipmaps:  chain.len
 		pixel_format: .rgba8
 		label:        c'velo3d-texture'
 	}
-	d.data.subimage[0][0] = gfx.Range{
-		ptr:  px.data
-		size: usize(px.len)
+	for i, level in chain {
+		d.data.subimage[0][i] = gfx.Range{
+			ptr:  level.data
+			size: usize(level.len)
+		}
 	}
 	return gfx.make_image(&d)
+}
+
+// downsample_rgba: the next mipmap level, each texel the average of (up to) 2x2 texels of `px`.
+fn downsample_rgba(px []u8, w int, h int) ([]u8, int, int) {
+	nw := math.max(1, w / 2)
+	nh := math.max(1, h / 2)
+	mut out := []u8{len: nw * nh * 4}
+	for y in 0 .. nh {
+		y0 := math.min(y * 2, h - 1)
+		y1 := math.min(y * 2 + 1, h - 1)
+		for x in 0 .. nw {
+			x0 := math.min(x * 2, w - 1)
+			x1 := math.min(x * 2 + 1, w - 1)
+			a := (y0 * w + x0) * 4
+			b := (y0 * w + x1) * 4
+			c := (y1 * w + x0) * 4
+			e := (y1 * w + x1) * 4
+			o := (y * nw + x) * 4
+			for k in 0 .. 4 {
+				out[o + k] = u8((int(px[a + k]) + int(px[b + k]) + int(px[c + k]) + int(px[e + k]) + 2) / 4)
+			}
+		}
+	}
+	return out, nw, nh
 }
 
 // mesh_for uploads `m` once under `key`.
@@ -450,7 +500,8 @@ fn (mut g Gpu) texture_from_bytes(key string, bytes []u8) ?GpuTexture {
 
 // versioned_texture: a texture made from pixels that change now and then (terrain splat maps, painted skies):
 // uploaded again, and the old image freed, when `version` changes. `make` (optional) builds the pixels lazily.
-fn (mut g Gpu) versioned_texture(key string, version int, px []u8, w int, h int, make ...fn () ([]u8, int, int)) gfx.Image {
+// `levels`: mipmap levels (see make_rgba_image_mips).
+fn (mut g Gpu) versioned_texture(key string, version int, levels int, px []u8, w int, h int, make ...fn () ([]u8, int, int)) gfx.Image {
 	if t := g.textures[key] {
 		if g.versions[key] == version && t.w > 0 {
 			return t.img
@@ -467,7 +518,7 @@ fn (mut g Gpu) versioned_texture(key string, version int, px []u8, w int, h int,
 		return g.white
 	}
 	t := GpuTexture{
-		img: make_rgba_image(data, dw, dh)
+		img: make_rgba_image_mips(data, dw, dh, levels)
 		w:   dw
 		h:   dh
 	}

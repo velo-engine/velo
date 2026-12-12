@@ -1009,9 +1009,12 @@ fn (mut r Renderer3D) draw_terrain(mut t Terrain3D, world core.Mat4) {
 	}
 	key := 'terrain:${voidptr(t)}'
 	gm := r.gpu.mesh_for('terrain:${voidptr(t.model)}', &t.model.meshes[0])
-	splat := r.gpu.versioned_texture('${key}:splat', t.version, t.splat, t.splat_size, t.splat_size)
-	atlas := r.gpu.versioned_texture('${key}:layers', t.layers_sig(), []u8{}, 0, 0, fn [t] () ([]u8, int, int) {
-		return t.layer_atlas(256), 512, 512
+	splat := r.gpu.versioned_texture('${key}:splat', t.version, max_mip_levels, t.splat, t.splat_size,
+		t.splat_size)
+	// the layer atlas stops at the level where the gutter around each layer is one texel (more would blend
+	// neighboring layers together)
+	atlas := r.gpu.versioned_texture('${key}:layers', t.layers_sig(), atlas_mip_levels, []u8{}, 0, 0, fn [t] () ([]u8, int, int) {
+		return t.layer_atlas(), 2 * terrain_cell, 2 * terrain_cell
 	})
 	tint := color4(t.tint, 1)
 	r.set_fs(fs_tint, tint)
@@ -1038,11 +1041,11 @@ fn (mut r Renderer3D) draw_sky(toward_sun core.Vec3) {
 	mut sky := r.sky
 	mut img := r.texture_image(sky.texture) or {
 		px, w, h := sky.procedural_pixels(toward_sun)
-		r.gpu.versioned_texture('sky:${voidptr(sky)}', sky.version, px, w, h)
+		r.gpu.versioned_texture('sky:${voidptr(sky)}', sky.version, 1, px, w, h)
 	}
 	if !sky.texture.is_set() {
 		px, w, h := sky.procedural_pixels(toward_sun)
-		img = r.gpu.versioned_texture('sky:${voidptr(sky)}', sky.version, px, w, h)
+		img = r.gpu.versioned_texture('sky:${voidptr(sky)}', sky.version, 1, px, w, h)
 	}
 	key := 'prim:skysphere'
 	mut md := model3d.MeshData{}

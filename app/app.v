@@ -18,6 +18,9 @@ pub:
 	width      int    = 960
 	height     int    = 540
 	scale_mode string = 'expand'
+	// Multisample anti-aliasing of the window: 4 smooths the edges of 3D models and the ground at little cost on
+	// phones (their tile GPUs resolve it on chip); 1 turns it off.
+	msaa int = 4
 	// Desktop window size at startup, in points; 0 = the design resolution.
 	window_width  int
 	window_height int
@@ -189,6 +192,7 @@ pub fn (mut a App) run() {
 		width:        if a.cfg.window_width > 0 { a.cfg.window_width } else { a.cfg.width }
 		height:       if a.cfg.window_height > 0 { a.cfg.window_height } else { a.cfg.height }
 		window_title: a.cfg.title
+		sample_count: if a.cfg.msaa > 1 { a.cfg.msaa } else { 1 }
 		font_path:    if a.cfg.font_path != '' { a.cfg.font_path } else { system_font() }
 		init_fn:      on_init
 		frame_fn:     on_frame

@@ -407,8 +407,17 @@ fn sample_gray(px []f32, w int, h int, u f32, v f32) f32 {
 	return a + (b - a) * fx + (c - a) * fy + (a - b - c + d) * fx * fy
 }
 
-// layer_atlas: the four layers in a 2x2 atlas of `cell` px squares (the splat shader picks the quadrants).
-fn (t &Terrain3D) layer_atlas(cell int) []u8 {
+// The terrain's 4 layers live in a 2x2 atlas of terrain_cell px squares. Each square holds its layer tile in the
+// middle, surrounded by a terrain_pad px gutter of the same tile wrapped around, so bilinear filtering and the
+// smaller mipmap levels at a tile's edge read the tile's own other side instead of the neighboring layer.
+const terrain_cell = 512
+const terrain_pad = 32
+const atlas_mip_levels = 6 // 512 -> 16 px squares; the gutter is 1 texel at the last level
+
+// layer_atlas: the 2x2 layer atlas (2 * terrain_cell px square, see terrain_cell).
+fn (t &Terrain3D) layer_atlas() []u8 {
+	cell := terrain_cell
+	inner := cell - 2 * terrain_pad
 	size := cell * 2
 	mut out := []u8{len: size * size * 4}
 	mut db := &assets.AssetDatabase(unsafe { nil })
@@ -424,21 +433,24 @@ fn (t &Terrain3D) layer_atlas(cell int) []u8 {
 		mut w, mut h := 0, 0
 		if refs[li].is_set() {
 			px, w, h = load_rgba(db, refs[li].id)
+			if w > 1 && h > 1 && !tiles_seamlessly(px, w, h) {
+				px = make_seamless(px, w, h)
+			}
 		}
 		for y in 0 .. cell {
+			// position in the tile (0..1, wrapped in the gutter)
+			ty := wrap01((f32(y - terrain_pad) + 0.5) / f32(inner))
 			for x in 0 .. cell {
+				tx := wrap01((f32(x - terrain_pad) + 0.5) / f32(inner))
 				o := ((oy + y) * size + ox + x) * 4
 				if w > 0 {
-					// nearest resample of the layer image to the cell
-					sx := x * w / cell
-					sy := y * h / cell
-					si := (sy * w + sx) * 4
-					out[o] = px[si]
-					out[o + 1] = px[si + 1]
-					out[o + 2] = px[si + 2]
+					r, g, b := sample_rgb_wrap(px, w, h, tx, ty)
+					out[o] = r
+					out[o + 1] = g
+					out[o + 2] = b
 				} else {
-					// the layer's color with a little grain
-					g := 0.85 + 0.3 * hash_noise(x, y, li)
+					// the layer's color with a little grain (repeats with the tile)
+					g := 0.85 + 0.3 * hash_noise(int(tx * f32(inner)), int(ty * f32(inner)), li)
 					c := cols[li]
 					out[o] = u8(math.clamp(f32(c.r) * g, 0, 255))
 					out[o + 1] = u8(math.clamp(f32(c.g) * g, 0, 255))
@@ -449,6 +461,82 @@ fn (t &Terrain3D) layer_atlas(cell int) []u8 {
 		}
 	}
 	return out
+}
+
+// tiles_seamlessly: whether the image's opposite edges match about as well as neighboring rows / columns do
+// (generated textures often do not, and the ground then shows a grid of lines, one per tile).
+fn tiles_seamlessly(px []u8, w int, h int) bool {
+	mut wrap, mut adj := 0, 0
+	for x in 0 .. w {
+		for k in 0 .. 3 {
+			wrap += math.abs(int(px[x * 4 + k]) - int(px[((h - 1) * w + x) * 4 + k]))
+			adj += math.abs(int(px[((h / 2) * w + x) * 4 + k]) - int(px[((h / 2 + 1) * w + x) * 4 + k]))
+		}
+	}
+	for y in 0 .. h {
+		for k in 0 .. 3 {
+			wrap += math.abs(int(px[(y * w) * 4 + k]) - int(px[(y * w + w - 1) * 4 + k]))
+			adj += math.abs(int(px[(y * w + w / 2) * 4 + k]) - int(px[(y * w + w / 2 + 1) * 4 + k]))
+		}
+	}
+	return wrap <= adj * 3 / 2
+}
+
+// make_seamless: near each edge the image fades into a copy of itself shifted by half its size (whose own seam
+// sits in the middle, where the fade has left it out), first across x then across y; the result tiles without
+// lines and keeps the middle of the image as it was.
+fn make_seamless(px []u8, w int, h int) []u8 {
+	mut a := px.clone()
+	for pass in 0 .. 2 {
+		n := if pass == 0 { w } else { h }
+		band := f32(n) * 0.25
+		mut b := []u8{len: a.len}
+		for y in 0 .. h {
+			for x in 0 .. w {
+				i := if pass == 0 { x } else { y }
+				d := f32(math.min(i, n - 1 - i))
+				k := 1 - smooth01(d / band)
+				sx := if pass == 0 { (x + w / 2) % w } else { x }
+				sy := if pass == 0 { y } else { (y + h / 2) % h }
+				o := (y * w + x) * 4
+				q := (sy * w + sx) * 4
+				for c in 0 .. 4 {
+					b[o + c] = u8(f32(a[o + c]) + (f32(a[q + c]) - f32(a[o + c])) * k + 0.5)
+				}
+			}
+		}
+		a = unsafe { b }
+	}
+	return a
+}
+
+fn wrap01(v f32) f32 {
+	return v - f32(math.floor(v))
+}
+
+// sample_rgb_wrap: bilinear sample of an RGBA image at (u, v) in 0..1, wrapping around the edges.
+fn sample_rgb_wrap(px []u8, w int, h int, u f32, v f32) (u8, u8, u8) {
+	x := u * f32(w) - 0.5
+	y := v * f32(h) - 0.5
+	xf := f32(math.floor(x))
+	yf := f32(math.floor(y))
+	fx := x - xf
+	fy := y - yf
+	x0 := ((int(xf) % w) + w) % w
+	y0 := ((int(yf) % h) + h) % h
+	x1 := (x0 + 1) % w
+	y1 := (y0 + 1) % h
+	a := (y0 * w + x0) * 4
+	b := (y0 * w + x1) * 4
+	c := (y1 * w + x0) * 4
+	d := (y1 * w + x1) * 4
+	mut res := [3]u8{}
+	for k in 0 .. 3 {
+		top := f32(px[a + k]) + (f32(px[b + k]) - f32(px[a + k])) * fx
+		bot := f32(px[c + k]) + (f32(px[d + k]) - f32(px[c + k])) * fx
+		res[k] = u8(math.clamp(top + (bot - top) * fy + 0.5, 0, 255))
+	}
+	return res[0], res[1], res[2]
 }
 
 // ---------- Skybox ----------

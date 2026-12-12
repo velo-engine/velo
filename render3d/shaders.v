@@ -184,6 +184,10 @@ vec3 pbr_brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec
 }
 '
 
+// the terrain atlas layout in texture coordinates (a square's tile and gutter, see terrain_cell)
+const atlas_inner = '${f32(terrain_cell - 2 * terrain_pad) / f32(2 * terrain_cell):.6f}'
+const atlas_pad = '${f32(terrain_pad) / f32(2 * terrain_cell):.6f}'
+
 // the lighting, shared by both languages (P = fs params array, T = sampled texel, W = world position, N = normal,
 // UV = texture coordinates; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
 const light_body = '
@@ -192,8 +196,13 @@ const light_body = '
 		if ((mflags & ${mat_splat}) != 0) {
 			// terrain: T holds the weights of 4 layers; each layer is a quadrant of the atlas, tiled P[material].x times
 			vec4 sw = T / max(dot(T, vec4(1.0)), 0.001);
-			vec2 lf = fract(UV * P[${fs_material}].x) * 0.49 + 0.005;
-			tx = TEX_N(lf) * sw.r + TEX_N(lf + vec2(0.5, 0.0)) * sw.g + TEX_N(lf + vec2(0.0, 0.5)) * sw.b + TEX_N(lf + vec2(0.5, 0.5)) * sw.a;
+			// the tile sits inside a gutter (see terrain_cell); the gradients come from the unwrapped coordinates, so
+			// the mipmap level does not jump where fract() wraps (that drew a line along every tile edge)
+			vec2 tuv = UV * P[${fs_material}].x;
+			vec2 lf = fract(tuv) * ${atlas_inner} + ${atlas_pad};
+			vec2 gx = dFdx(tuv) * ${atlas_inner};
+			vec2 gy = dFdy(tuv) * ${atlas_inner};
+			tx = TEX_NG(lf, gx, gy) * sw.r + TEX_NG(lf + vec2(0.5, 0.0), gx, gy) * sw.g + TEX_NG(lf + vec2(0.0, 0.5), gx, gy) * sw.b + TEX_NG(lf + vec2(0.5, 0.5), gx, gy) * sw.a;
 			tx.a = 1.0;
 		}
 		vec4 base = tx * P[${fs_tint}];
@@ -221,7 +230,9 @@ const light_body = '
 				float inv = inversesqrt(max(max(dot(tt, tt), dot(bb, bb)), 0.000000000001));
 				n = normalize(tt * (inv * tn.x) - bb * (inv * tn.y) + ng * tn.z);
 			}
-			// the sun shadow map: 3x3 percentage-closer filtering, depth packed into rgba8
+			// the sun shadow map: depth packed into rgba8, filtered like a 3x3 box of bilinear lookups (16 texels with
+			// weights from the position inside the texel), so shadow edges are smooth gradients, not 1-texel steps;
+			// faded out toward the edge of the map so shadows do not end in a line
 			float sh = 1.0;
 			if (P[${fs_shadow}].x > 0.0 && (flags & ${mat_receive}) != 0) {
 				float ndl_g = clamp(dot(ng, l), 0.0, 1.0);
@@ -229,15 +240,23 @@ const light_body = '
 				vec4 sc = mat4(P[${fs_shadow_vp}], P[${fs_shadow_vp} + 1], P[${fs_shadow_vp} + 2], P[${fs_shadow_vp} + 3]) * vec4(wp, 1.0);
 				float zref = sc.z - P[${fs_shadow}].y;
 				if (sc.x > 0.0 && sc.x < 1.0 && sc.y > 0.0 && sc.y < 1.0 && zref < 1.0) {
+					float ts = P[${fs_shadow}].w;
+					vec2 sp = sc.xy / ts - 0.5;
+					vec2 sf = fract(sp);
+					vec2 sb = (floor(sp) + 0.5) * ts;
 					float lit = 0.0;
-					for (int ix = -1; ix <= 1; ix++) {
-						for (int iy = -1; iy <= 1; iy++) {
-							vec2 o = vec2(float(ix), float(iy)) * P[${fs_shadow}].w;
-							float dep = dot(TEX_SH(sc.xy + o), vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
-							lit += (zref <= dep) ? 1.0 : 0.0;
+					for (int iy = 0; iy < 4; iy++) {
+						float wy = iy == 0 ? 1.0 - sf.y : (iy == 3 ? sf.y : 1.0);
+						for (int ix = 0; ix < 4; ix++) {
+							float wx = ix == 0 ? 1.0 - sf.x : (ix == 3 ? sf.x : 1.0);
+							vec2 so = sb + vec2(float(ix - 1), float(iy - 1)) * ts;
+							float dep = dot(TEX_SH(so), vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
+							lit += (zref <= dep) ? wx * wy : 0.0;
 						}
 					}
-					sh = lit / 9.0;
+					vec2 se = abs(sc.xy - 0.5) * 2.0;
+					float edge = smoothstep(0.82, 0.98, max(se.x, se.y));
+					sh = mix(lit / 9.0, 1.0, edge);
 				}
 				sh = 1.0 - P[${fs_shadow}].x * (1.0 - sh);
 			}
@@ -317,9 +336,13 @@ fn msl_glue(src string) string {
 fn mesh_fs(lang Lang) string {
 	if lang == .msl {
 		funcs := msl_glue(light_funcs)
-		body := msl_glue(light_body.replace('P[', 'u.p[').replace('TEX_N(', 'ntex.sample(smp, ').replace('TEX_MR(',
-			'mtex.sample(smp, ').replace('TEX_SH(', 'stex.sample(ssmp, ')).replace('sample(ssmp, sc.xy + o)',
-			'sample(ssmp, sc.xy + o, level(0))')
+		body := msl_glue(light_body.replace('P[', 'u.p[').replace('TEX_NG(lf + vec2(0.5, 0.0), gx, gy)',
+			'ntex.sample(smp, lf + vec2(0.5, 0.0), gradient2d(gx, gy))').replace('TEX_NG(lf + vec2(0.0, 0.5), gx, gy)',
+			'ntex.sample(smp, lf + vec2(0.0, 0.5), gradient2d(gx, gy))').replace('TEX_NG(lf + vec2(0.5, 0.5), gx, gy)',
+			'ntex.sample(smp, lf + vec2(0.5, 0.5), gradient2d(gx, gy))').replace('TEX_NG(lf, gx, gy)',
+			'ntex.sample(smp, lf, gradient2d(gx, gy))').replace('TEX_N(', 'ntex.sample(smp, ').replace('TEX_MR(',
+			'mtex.sample(smp, ').replace('TEX_SH(', 'stex.sample(ssmp, ')).replace('sample(ssmp, so)',
+			'sample(ssmp, so, level(0))')
 		return '#include <metal_stdlib>
 using namespace metal;
 struct params { float4 p[${fs_slots}]; };
@@ -339,7 +362,8 @@ ${body}
 }
 '
 	}
-	body := light_body.replace('P[', 'fs_params[').replace('TEX_N(', 'texture(nrm_smp, ').replace('TEX_MR(',
+	body := light_body.replace('P[', 'fs_params[').replace('TEX_NG(', 'textureGrad(nrm_smp, ').replace('TEX_N(',
+		'texture(nrm_smp, ').replace('TEX_MR(',
 		'texture(mr_smp, ').replace('TEX_SH(', 'texture(shadow_smp, ')
 	return glsl_header(lang) +
 		'uniform vec4 fs_params[${fs_slots}];
