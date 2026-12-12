@@ -202,7 +202,13 @@ const light_body = '
 			vec2 lf = fract(tuv) * ${atlas_inner} + ${atlas_pad};
 			vec2 gx = dFdx(tuv) * ${atlas_inner};
 			vec2 gy = dFdy(tuv) * ${atlas_inner};
-			tx = TEX_NG(lf, gx, gy) * sw.r + TEX_NG(lf + vec2(0.5, 0.0), gx, gy) * sw.g + TEX_NG(lf + vec2(0.0, 0.5), gx, gy) * sw.b + TEX_NG(lf + vec2(0.5, 0.5), gx, gy) * sw.a;
+			// most of the ground is one or two layers: skip the lookups of layers that are not there (the gradients
+			// are explicit, so the lookups may sit in branches)
+			tx = vec4(0.0);
+			if (sw.r > 0.004) { tx += TEX_NG(lf, gx, gy) * sw.r; }
+			if (sw.g > 0.004) { tx += TEX_NG(lf + vec2(0.5, 0.0), gx, gy) * sw.g; }
+			if (sw.b > 0.004) { tx += TEX_NG(lf + vec2(0.0, 0.5), gx, gy) * sw.b; }
+			if (sw.a > 0.004) { tx += TEX_NG(lf + vec2(0.5, 0.5), gx, gy) * sw.a; }
 			tx.a = 1.0;
 		}
 		vec4 base = tx * P[${fs_tint}];
@@ -230,9 +236,10 @@ const light_body = '
 				float inv = inversesqrt(max(max(dot(tt, tt), dot(bb, bb)), 0.000000000001));
 				n = normalize(tt * (inv * tn.x) - bb * (inv * tn.y) + ng * tn.z);
 			}
-			// the sun shadow map: depth packed into rgba8, filtered like a 3x3 box of bilinear lookups (16 texels with
-			// weights from the position inside the texel), so shadow edges are smooth gradients, not 1-texel steps;
-			// faded out toward the edge of the map so shadows do not end in a line
+			// the sun shadow map: depth packed into rgba8, filtered like a 2x2 box of bilinear lookups (9 texels with
+			// weights from the position inside the texel: as many reads as a plain 3x3 filter, but shadow edges are
+			// smooth gradients instead of 1-texel steps); faded out toward the edge of the map so shadows do not end
+			// in a line
 			float sh = 1.0;
 			if (P[${fs_shadow}].x > 0.0 && (flags & ${mat_receive}) != 0) {
 				float ndl_g = clamp(dot(ng, l), 0.0, 1.0);
@@ -241,22 +248,22 @@ const light_body = '
 				float zref = sc.z - P[${fs_shadow}].y;
 				if (sc.x > 0.0 && sc.x < 1.0 && sc.y > 0.0 && sc.y < 1.0 && zref < 1.0) {
 					float ts = P[${fs_shadow}].w;
-					vec2 sp = sc.xy / ts - 0.5;
+					vec2 sp = sc.xy / ts - 1.0; // texel space, half a texel back: the two lookups per axis sit at sp, sp + 1
 					vec2 sf = fract(sp);
 					vec2 sb = (floor(sp) + 0.5) * ts;
 					float lit = 0.0;
-					for (int iy = 0; iy < 4; iy++) {
-						float wy = iy == 0 ? 1.0 - sf.y : (iy == 3 ? sf.y : 1.0);
-						for (int ix = 0; ix < 4; ix++) {
-							float wx = ix == 0 ? 1.0 - sf.x : (ix == 3 ? sf.x : 1.0);
-							vec2 so = sb + vec2(float(ix - 1), float(iy - 1)) * ts;
+					for (int iy = 0; iy < 3; iy++) {
+						float wy = iy == 0 ? 1.0 - sf.y : (iy == 2 ? sf.y : 1.0);
+						for (int ix = 0; ix < 3; ix++) {
+							float wx = ix == 0 ? 1.0 - sf.x : (ix == 2 ? sf.x : 1.0);
+							vec2 so = sb + vec2(float(ix), float(iy)) * ts;
 							float dep = dot(TEX_SH(so), vec4(1.0, 1.0 / 255.0, 1.0 / 65025.0, 1.0 / 16581375.0));
 							lit += (zref <= dep) ? wx * wy : 0.0;
 						}
 					}
 					vec2 se = abs(sc.xy - 0.5) * 2.0;
 					float edge = smoothstep(0.82, 0.98, max(se.x, se.y));
-					sh = mix(lit / 9.0, 1.0, edge);
+					sh = mix(lit / 4.0, 1.0, edge);
 				}
 				sh = 1.0 - P[${fs_shadow}].x * (1.0 - sh);
 			}
