@@ -972,8 +972,10 @@ export class ProgressBar extends core.Component {
 	static __vname = 'render.ProgressBar'
 	static __fields: FieldSpec[] = [
 		{ name: 'progress', type: 'f32' },
-		{ name: 'direction', type: 'string', choices: ['horizontal', 'vertical'] },
+		{ name: 'direction', type: 'string', choices: ['horizontal', 'vertical', 'radial'] },
 		{ name: 'reverse', type: 'bool' },
+		{ name: 'thickness', type: 'f32' },
+		{ name: 'start_angle', type: 'f32' },
 		{ name: 'fill_color', type: 'Color' },
 		{ name: 'back_color', type: 'Color' },
 		{ name: 'radius', type: 'f32' },
@@ -984,6 +986,8 @@ export class ProgressBar extends core.Component {
 	progress = 0.5
 	direction = 'horizontal'
 	reverse = false
+	thickness = 0
+	start_angle = 0
 	fill_color = rgba(90, 200, 120, 255)
 	back_color = rgba(0, 0, 0, 120)
 	radius = 0
@@ -1010,7 +1014,32 @@ export class ProgressBar extends core.Component {
 		const w = r.w * k
 		return this.reverse ? new Rect(r.x + r.w - w, r.y, w, r.h) : new Rect(r.x, r.y, w, r.h)
 	}
+	// radial_quads: the pieces of a radial bar covering `k` (0..1) of the circle inside `r`, in node space. Each is
+	// 4 corners as x,y pairs (outer, outer, inner, inner); a pie's inner corners are both the center.
+	radial_quads(r: Rect, k: number): number[][] {
+		const part = clamp01(k)
+		const outer = Math.min(r.w, r.h) / 2
+		if (part <= 0 || outer <= 0) return []
+		const inner = this.thickness > 0 && this.thickness < outer ? outer - this.thickness : 0
+		const cx = r.x + r.w / 2
+		const cy = r.y + r.h / 2
+		const n = Math.ceil(part * radial_segments)
+		const sweep = part * 360 * (this.reverse ? -1 : 1)
+		const quads: number[][] = []
+		for (let i = 0; i < n; i++) {
+			const a = ((this.start_angle + (sweep * i) / n) * Math.PI) / 180
+			const b = ((this.start_angle + (sweep * (i + 1)) / n) * Math.PI) / 180
+			const ax = Math.sin(a), ay = -Math.cos(a)
+			const bx = Math.sin(b), by = -Math.cos(b)
+			quads.push([cx + ax * outer, cy + ay * outer, cx + bx * outer, cy + by * outer,
+				cx + bx * inner, cy + by * inner, cx + ax * inner, cy + ay * inner])
+		}
+		return quads
+	}
 }
+
+// segments of a whole circle
+const radial_segments = 64
 
 export class ScrollView extends core.Component {
 	static __vname = 'render.ScrollView'
@@ -2491,8 +2520,24 @@ export class Renderer {
 		const t = p.node.get_component<UITransform>(UITransform)
 		if (t === null) return
 		const rc = t.rect()
+		if (p.direction === 'radial') {
+			this.fill_radial(m, p, rc, 1, p.back_color)
+			this.fill_radial(m, p, rc, p.progress, p.fill_color)
+			return
+		}
 		this.fill_quad(m, rc, p.radius, p.back_color)
 		this.fill_quad(m, p.fill_rect(rc), p.radius, p.fill_color)
+	}
+
+	fill_radial(m: Affine2, p: ProgressBar, rc: Rect, k: number, c: Color) {
+		if (c.a === 0) return
+		for (const q of p.radial_quads(rc, k)) {
+			// a pie's piece is a triangle: its two inner corners are the same point
+			const len = q[4] === q[6] && q[5] === q[7] ? 6 : 8
+			const flat: number[] = []
+			for (let i = 0; i < len; i += 2) flat.push(m.apply_x(q[i], q[i + 1]), m.apply_y(q[i], q[i + 1]))
+			this.gfx.convex_poly(flat, c)
+		}
 	}
 
 	draw_sprite(s: Sprite, m: Affine2) {

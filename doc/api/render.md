@@ -22,7 +22,7 @@ Drawing and UI components on top of `gg`. Components are added in `.scene` files
 | `Button` | `target`, colors per state, `interactable`, `clicked`, `on_click(fn)`, `press()` |
 | `Toggle` | `is_on`, `changed`, `bind`, `checkmark` |
 | `TextInput` | `text`, `placeholder`, `max_length`, `password`, `changed`, `submitted`, `focus()`, `blur()` |
-| `ProgressBar` | `progress`, `direction`, `reverse`, `bind`, `bind_max`, `bind_max_key` |
+| `ProgressBar` | `progress`, `direction`, `reverse`, `thickness`, `start_angle`, `bind`, `bind_max`, `bind_max_key` |
 | `ScrollView` | `content`, `horizontal`, `vertical`, `inertia`, `elastic`, `clip`, `scroll_to_top()`, `scroll_to_bottom()` |
 | `Layout` | `vertical`, `horizontal`, `grid`, `spacing`, `padding`, `child_align`, `columns`, `resize` |
 | `Widget` | `align_left`, `align_right`, `align_top`, `align_bottom`, `left`, `right`, `top`, `bottom`, `safe_area` |

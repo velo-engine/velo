@@ -382,17 +382,24 @@ fn (mut t Toggle) sync() {
 	}
 }
 
+// segments of a whole circle
+const radial_segments = 64
+
 // ProgressBar — draws a background and a fill covering `progress` (0..1) of the node's UITransform rectangle.
+// `direction = "radial"` draws a circle instead (cooldowns, charge rings): a ring `thickness` wide, or a pie when
+// thickness is 0, sweeping clockwise from `start_angle`.
 pub struct ProgressBar {
 	core.Component
 pub mut:
 	progress f32 = 0.5
-	// 'vertical' fills bottom to top
-	direction  string = 'horizontal' @[choices: 'horizontal|vertical']
-	reverse    bool // fill right to left / top to bottom
-	fill_color core.Color = core.rgba(90, 200, 120, 255)
-	back_color core.Color = core.rgba(0, 0, 0, 120)
-	radius     f32
+	// 'vertical' fills bottom to top, 'radial' around a circle
+	direction   string = 'horizontal' @[choices: 'horizontal|vertical|radial']
+	reverse     bool // fill right to left / top to bottom / counter-clockwise
+	thickness   f32  // radial: the ring's width; 0 = a full pie
+	start_angle f32  // radial: where the fill starts, degrees clockwise from the top
+	fill_color  core.Color = core.rgba(90, 200, 120, 255)
+	back_color  core.Color = core.rgba(0, 0, 0, 120)
+	radius      f32
 	// Fills from a number in the saved data (`scene.store`): progress = value / `bind_max` (a number, or the value of
 	// the key `bind_max_key` when set), e.g. `bind = "hp"  bind_max_key = "max_hp"`. Missing keys leave `progress` alone.
 	bind         string
@@ -424,6 +431,30 @@ pub fn (p &ProgressBar) fill_rect(r Rect) Rect {
 	}
 	w := r.w * k
 	return if p.reverse { Rect{r.x + r.w - w, r.y, w, r.h} } else { Rect{r.x, r.y, w, r.h} }
+}
+
+// radial_quads: the pieces of a radial bar covering `k` (0..1) of the circle inside `r`, in node space. Each is
+// 4 corners (outer, outer, inner, inner); a pie's inner corners are both the center.
+pub fn (p &ProgressBar) radial_quads(r Rect, k f32) [][]core.Vec2 {
+	part := clamp01(k)
+	outer := f32(math.min(r.w, r.h)) / 2
+	if part <= 0 || outer <= 0 {
+		return []
+	}
+	inner := if p.thickness > 0 && p.thickness < outer { outer - p.thickness } else { f32(0) }
+	center := core.vec2(r.x + r.w / 2, r.y + r.h / 2)
+	n := int(math.ceil(part * radial_segments))
+	sweep := part * 360 * (if p.reverse { f32(-1) } else { f32(1) })
+	mut quads := [][]core.Vec2{cap: n}
+	for i in 0 .. n {
+		a := math.radians(p.start_angle + sweep * f32(i) / f32(n))
+		b := math.radians(p.start_angle + sweep * f32(i + 1) / f32(n))
+		da := core.vec2(f32(math.sin(a)), f32(-math.cos(a)))
+		db := core.vec2(f32(math.sin(b)), f32(-math.cos(b)))
+		quads << [center + da.mul(outer), center + db.mul(outer), center + db.mul(inner),
+			center + da.mul(inner)]
+	}
+	return quads
 }
 
 // ---------- ScrollView ----------

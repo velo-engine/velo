@@ -1,3 +1,4 @@
+import math
 import os
 import time
 import velo.core
@@ -449,6 +450,26 @@ fn test_progress_bar_binds_value_over_max() {
 	s.store.set_int('ammo', 2)
 	s.update(0.016)
 	assert fixed.progress == 0.25
+}
+
+fn test_radial_progress_quads() {
+	mut p := render.ProgressBar{
+		direction: 'radial'
+		thickness: 10
+	}
+	rc := render.Rect{-50, -50, 100, 100}
+	assert p.radial_quads(rc, 0).len == 0
+	assert p.radial_quads(rc, 1).len == 64
+	quads := p.radial_quads(rc, 0.25) // a quarter clockwise: from the top to the right
+	assert quads.len == 16
+	first, last := quads[0][0], quads[quads.len - 1][1]
+	assert math.abs(first.x) < 0.01 && math.abs(first.y + 50) < 0.01
+	assert math.abs(last.x - 50) < 0.01 && math.abs(last.y) < 0.01
+	assert math.abs(quads[0][3].y + 40) < 0.01 // the ring's inner edge
+	p.reverse = true
+	assert math.abs(p.radial_quads(rc, 0.25).last()[1].x + 50) < 0.01
+	p.thickness = 0 // a pie
+	assert p.radial_quads(rc, 0.5)[0][2] == core.vec2(0, 0)
 }
 
 fn test_toggle_binds_both_ways() {

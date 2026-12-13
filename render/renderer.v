@@ -31,7 +31,7 @@ mut:
 	// Set by draw_scene for the frame: the scene whose lights apply_lighting draws before the first Canvas node.
 	light_scene  &core.Scene = unsafe { nil }
 	light_window core.Affine2
-	light_camera core.Affine2 // world -> game screen for placing the lights (the scene's camera)
+	light_camera core.Affine2         // world -> game screen for placing the lights (the scene's camera)
 	shaders      map[string]GpuShader // shader asset ID -> pipeline
 	draw_list    &DrawList = unsafe { nil } // draw_tree's, kept between frames so drawing does not allocate it
 	batch        SpriteBatch // the open run of plain sprites (see batch.v)
@@ -480,8 +480,35 @@ fn (mut r Renderer) draw_panel(p &Panel, m core.Affine2) {
 fn (mut r Renderer) draw_progress(p &ProgressBar, m core.Affine2) {
 	t := p.node.get_component[UITransform]() or { return }
 	rc := t.rect()
+	if p.direction == 'radial' {
+		r.fill_radial(m, p, rc, 1, p.back_color)
+		r.fill_radial(m, p, rc, p.progress, p.fill_color)
+		return
+	}
 	r.fill_quad(m, rc, p.radius, p.back_color)
 	r.fill_quad(m, p.fill_rect(rc), p.radius, p.fill_color)
+}
+
+fn (mut r Renderer) fill_radial(m core.Affine2, p &ProgressBar, rc Rect, k f32, c core.Color) {
+	if c.a == 0 {
+		return
+	}
+	quads := p.radial_quads(rc, k)
+	for q in quads {
+		a := m.apply(q[0])
+		b := m.apply(q[1])
+		cc := m.apply(q[2])
+		d := m.apply(q[3])
+		// a pie's piece is a triangle: its two inner corners are the same point
+		if q[2] == q[3] {
+			r.ctx.draw_convex_poly([a.x, a.y, b.x, b.y, cc.x, cc.y], to_gg(c))
+		} else {
+			r.ctx.draw_convex_poly([a.x, a.y, b.x, b.y, cc.x, cc.y, d.x, d.y], to_gg(c))
+		}
+	}
+	if quads.len > 0 {
+		r.draw_calls++
+	}
 }
 
 fn (mut r Renderer) draw_sprite(s &Sprite, m core.Affine2) {
