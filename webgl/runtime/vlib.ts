@@ -325,6 +325,9 @@ export class Time {
 	unix(): number {
 		return Math.floor(this.ms / 1000)
 	}
+	local_unix(): number {
+		return Math.floor(this.ms / 1000) - new Date(this.ms).getTimezoneOffset() * 60
+	}
 	unix_milli(): number {
 		return this.ms
 	}

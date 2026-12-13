@@ -1791,6 +1791,8 @@ export class Input {
 	mouse_from_touch = false
 	text = ''
 	text_editing = false
+	focus_lost = false
+	leave_app = false
 
 	is_down(k: Key): boolean {
 		return this.down.get(k) === true
@@ -1874,6 +1876,8 @@ export class Input {
 		this.repeated.clear()
 		this.text = ''
 		this.text_editing = false
+		this.focus_lost = false
+		this.leave_app = false
 		this.mouse_pressed = false
 		this.mouse_released = false
 		this.scroll = new Vec2()

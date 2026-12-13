@@ -404,6 +404,7 @@ export class App {
 		})
 		document.addEventListener('visibilitychange', () => {
 			if (document.hidden) {
+				inp.focus_lost = true
 				audio.mixer().set_paused(true)
 				this.store.save_if_changed()
 			} else {

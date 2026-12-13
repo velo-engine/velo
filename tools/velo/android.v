@@ -153,6 +153,29 @@ fn ensure_screen_orientation(vab_exe string, orientation string) {
 	}
 }
 
+// ensure_back_key keeps Android delivering Back as a key press. Apps targeting API 33+ otherwise get the
+// predictive-back callback (on by default from Android 16), which finishes a NativeActivity without the game
+// seeing anything.
+fn ensure_back_key(vab_exe string) {
+	vab_dir := os.dir(vab_exe)
+	candidates := [
+		os.join_path(vab_dir, 'platforms', 'android', 'AndroidManifest.xml'),
+		os.join_path(os.vmodules_dir(), 'vab', 'platforms', 'android', 'AndroidManifest.xml'),
+	]
+	attr := 'android:enableOnBackInvokedCallback="false"'
+	for path in candidates {
+		if !os.is_file(path) {
+			continue
+		}
+		src := os.read_file(path) or { continue }
+		if !src.contains(attr) {
+			os.write_file(path, src.replace('<application\n', '<application\n\t\t${attr}\n')) or {
+				fail('cannot write ${path}: ${err}')
+			}
+		}
+	}
+}
+
 // ensure_java_home points JAVA_HOME at a JDK for vab (keytool, jarsigner, ...), falling back to the one bundled
 // with Android Studio. vab runs the JDK tools through a shell without quoting, so a path with spaces (like
 // "Android Studio.app") is replaced by a space-free symlink in the user cache directory.
@@ -252,6 +275,7 @@ fn build_android(home string, p Project, o MobileOptions) {
 	vab := find_vab()
 	ensure_vactivity(vab)
 	ensure_screen_orientation(vab, p.orientation)
+	ensure_back_key(vab)
 	load_android_env(p)
 	ensure_java_home()
 	mut opt := new_asset_optimizer(p, o.optimize)

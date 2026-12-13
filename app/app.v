@@ -33,7 +33,8 @@ pub:
 	language string = 'en'
 	// The developer tools: F1 overlay, F2 profiler, ` console (see core.Console). Turn off for the shipped game.
 	debug_tools bool = true
-	// Esc closes the game on desktop. Turn off when the game uses Esc itself (cancel, back, pause).
+	// Esc closes the game on desktop, and Back closes it on Android. Turn off when the game uses them itself
+	// (cancel, back, pause): Android's Back then arrives as Key.escape, and the game leaves with Input.leave_app.
 	escape_quits bool = true
 	// Draw sprites from the atlas pages `velo build` made (folders with an atlas.toml, see `velo atlas`), so sprites
 	// on different textures draw as one batch (see render/atlas.v). Off: every texture is its own GPU image.
@@ -219,6 +220,16 @@ pub fn (mut a App) run() {
 	android_gc_release_ui_thread()
 }
 
+// leave: the game asked to be left (Input.leave_app, e.g. Back or Esc on its first screen). Phones go to the
+// home screen on Android and ignore it on iOS, where apps do not close themselves.
+fn (mut a App) leave() {
+	$if android {
+		C.velo_android_to_home(sapp.android_get_native_activity())
+	} $else $if !ios {
+		a.ctx.quit()
+	}
+}
+
 fn on_init(mut a App) {
 	android_gc_register_thread()
 	android_gc_pin_fonts(a.ctx)
@@ -268,6 +279,12 @@ fn on_frame(mut a App) {
 			a.profiler.reset()
 		}
 	}
+	$if android {
+		if !a.cfg.escape_quits && C.velo_android_take_back_key() == 1 {
+			a.input.key_down(int(core.Key.escape))
+			a.input.key_up(int(core.Key.escape))
+		}
+	}
 	a.profiler.begin('update')
 	a.fit_scale()
 	a.update_fit()
@@ -285,6 +302,9 @@ fn on_frame(mut a App) {
 	a.scene.update(dt)
 	a.profiler.end('update')
 	a.sync_keyboard()
+	if a.input.leave_app {
+		a.leave()
+	}
 	a.input.end_frame()
 	a.preload.pump(mut a.renderer)
 	a.update_scene_change(dt)
