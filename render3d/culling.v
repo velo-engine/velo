@@ -16,10 +16,10 @@ mut:
 // frustum_of: the planes of a view-projection matrix (OpenGL depth -1..1, column-major).
 fn frustum_of(vp core.Mat4) Frustum {
 	m := vp.m
-	row := fn [m] (i int) [4]f32 {
-		return [m[i], m[4 + i], m[8 + i], m[12 + i]]!
-	}
-	r0, r1, r2, r3 := row(0), row(1), row(2), row(3)
+	r0 := [m[0], m[4], m[8], m[12]]!
+	r1 := [m[1], m[5], m[9], m[13]]!
+	r2 := [m[2], m[6], m[10], m[14]]!
+	r3 := [m[3], m[7], m[11], m[15]]!
 	mut f := Frustum{}
 	for i in 0 .. 4 {
 		f.planes[0][i] = r3[i] + r0[i] // left
@@ -108,10 +108,17 @@ fn (mut r Renderer3D) cull_to_view(view_proj core.Mat4) int {
 	}
 	f := frustum_of(view_proj)
 	before := r.items.len
-	r.items = r.items.filter(fn [f] (it DrawItem) bool {
+	// compacted in place, not with filter(fn [f] ...): iOS devices can't run V closures
+	mut n := 0
+	for i in 0 .. before {
+		it := r.items[i]
 		c, rad, ok := item_sphere(it)
-		return !ok || f.sphere_visible(c, rad)
-	})
+		if !ok || f.sphere_visible(c, rad) {
+			r.items[n] = it
+			n++
+		}
+	}
+	r.items.trim(n)
 	return before - r.items.len
 }
 

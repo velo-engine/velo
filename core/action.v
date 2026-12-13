@@ -187,16 +187,8 @@ pub fn (i &Input) action_value(action string) f32 {
 			.key {
 				if i.down[b.code] { f32(1) } else { f32(0) }
 			}
-			.pad_button {
-				i.pad_any(b.pad, fn [b] (p &GamepadState) f32 {
-					return if p.down[b.code] { f32(1) } else { f32(0) }
-				})
-			}
-			.pad_axis {
-				i.pad_any(b.pad, fn [b] (p &GamepadState) f32 {
-					a := apply_deadzone(p.axes[b.code])
-					return if a * f32(b.sign) > 0 { a * f32(b.sign) } else { f32(0) }
-				})
+			.pad_button, .pad_axis {
+				i.pad_any(b)
 			}
 		}
 		if x > v {
@@ -206,14 +198,21 @@ pub fn (i &Input) action_value(action string) f32 {
 	return v
 }
 
-// pad_any: the largest value of f over the gamepad `pad`, or over all connected ones for -1.
-fn (i &Input) pad_any(pad int, f fn (&GamepadState) f32) f32 {
+// pad_any: the largest value of the pad binding `b` over its gamepad, or over all connected ones for -1.
+// It takes the binding rather than a closure: iOS devices can't run V closures.
+fn (i &Input) pad_any(b Binding) f32 {
 	mut v := f32(0)
 	for n in 0 .. max_gamepads {
-		if (pad >= 0 && pad != n) || !i.pads[n].connected {
+		if (b.pad >= 0 && b.pad != n) || !i.pads[n].connected {
 			continue
 		}
-		x := f(&i.pads[n])
+		mut x := f32(0)
+		if b.kind == .pad_button {
+			x = if i.pads[n].down[b.code] { f32(1) } else { f32(0) }
+		} else {
+			a := apply_deadzone(i.pads[n].axes[b.code])
+			x = if a * f32(b.sign) > 0 { a * f32(b.sign) } else { f32(0) }
+		}
 		if x > v {
 			v = x
 		}

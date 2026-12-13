@@ -896,17 +896,19 @@ fn (c &GChan) sample(t f64) []f64 {
 // sample_quat: rotations blend along the shorter arc (spline results are renormalized).
 fn (c &GChan) sample_quat(t f64) core.Quat {
 	lo, hi, k := c.span(t)
-	q := fn [c] (i int) core.Quat {
-		return core.Quat{f32(c.value(i, 0)), f32(c.value(i, 1)), f32(c.value(i, 2)), f32(c.value(i, 3))}.normalized()
-	}
+	// no closures here: V builds them as code at run time, which iOS devices kill the app for
 	if lo == hi || c.interp == 1 {
-		return q(lo)
+		return c.key_quat(lo)
 	}
 	if c.interp == 2 {
 		v := c.sample(t)
 		return core.Quat{f32(v[0]), f32(v[1]), f32(v[2]), f32(v[3])}.normalized()
 	}
-	return q(lo).slerp(q(hi), f32(k))
+	return c.key_quat(lo).slerp(c.key_quat(hi), f32(k))
+}
+
+fn (c &GChan) key_quat(i int) core.Quat {
+	return core.Quat{f32(c.value(i, 0)), f32(c.value(i, 1)), f32(c.value(i, 2)), f32(c.value(i, 3))}.normalized()
 }
 
 fn (mut g Gltf) build_clips(mut m Model) ! {
