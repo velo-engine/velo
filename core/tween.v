@@ -138,6 +138,11 @@ struct Track {
 	get      fn () f32  = unsafe { nil } // value: reads the start value when the step starts
 	set      fn (v f32) = unsafe { nil } // value: writes it
 	on_call  fn ()      = unsafe { nil }
+	// Context variants (see call_with / progress_with): a plain function plus a pointer it is given. These take
+	// no closure, so they also work where closures cannot run (iOS forbids the executable memory they need).
+	ctx        voidptr
+	on_call_cx fn (voidptr)             = unsafe { nil }
+	set_cx     fn (voidptr, f32)        = unsafe { nil }
 mut:
 	from     Vec2
 	to       Vec2
@@ -274,6 +279,28 @@ pub fn (t &Tween) wait(seconds f32) &Tween {
 // call runs `f` when the sequence gets there (it may destroy the node).
 pub fn (t &Tween) call(f fn ()) &Tween {
 	return t.add(0, Track{ kind: .call, on_call: f })
+}
+
+// call_with is call for code that needs a value: `f` gets `ctx` back, e.g. a node pointer. Use a plain function
+// literal (no captured variables) and pass what it needs as `ctx`:
+//   n.tween().wait(0.5).call_with(fn (p voidptr) { unsafe { &core.Node(p) }.destroy() }, n)
+// Closures that capture variables are not usable on iOS, so prefer this in code that ships there.
+pub fn (t &Tween) call_with(f fn (voidptr), ctx voidptr) &Tween {
+	return t.add(0, Track{ kind: .call, on_call_cx: f, ctx: ctx })
+}
+
+// progress_with is progress for code that needs a value: `set` gets `ctx` back and 0..1 (eased).
+pub fn (t &Tween) progress_with(set fn (voidptr, f32), ctx voidptr, duration f32, ease Ease) &Tween {
+	return t.add(duration, Track{
+		kind:   .value
+		target: vec2(1, 0)
+		ease:   ease
+		get:    fn () f32 {
+			return 0
+		}
+		set_cx: set
+		ctx:    ctx
+	})
 }
 
 // delay waits before the first step.
@@ -427,7 +454,13 @@ fn (mut t Tween) apply(idx int, elapsed f32, backwards bool) {
 			.position { n.position = v }
 			.rotation { n.rotation = v.x }
 			.scale { n.scale = v }
-			.value { tr.set(v.x) }
+			.value {
+				if tr.set_cx != unsafe { nil } {
+					tr.set_cx(tr.ctx, v.x)
+				} else {
+					tr.set(v.x)
+				}
+			}
 			.call {}
 		}
 	}
@@ -435,8 +468,12 @@ fn (mut t Tween) apply(idx int, elapsed f32, backwards bool) {
 
 fn (mut t Tween) fire_calls(idx int) {
 	for tr in t.steps[idx].tracks {
-		if tr.kind == .call && tr.on_call != unsafe { nil } && !t.node.destroyed {
-			tr.on_call()
+		if tr.kind == .call && !t.node.destroyed {
+			if tr.on_call_cx != unsafe { nil } {
+				tr.on_call_cx(tr.ctx)
+			} else if tr.on_call != unsafe { nil } {
+				tr.on_call()
+			}
 		}
 	}
 }
