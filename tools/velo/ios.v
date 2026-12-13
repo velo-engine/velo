@@ -699,11 +699,15 @@ fn pick_device(xcrun string) string {
 		fail('cannot parse `devicectl list devices`: ${err}')
 	}
 	result := (root.as_map()['result'] or { json2.Any(map[string]json2.Any{}) }).as_map()
-	for d in (result['devices'] or { json2.Any([]json2.Any{}) }).as_array() {
-		m := d.as_map()
-		hw := (m['hardwareProperties'] or { json2.Any(map[string]json2.Any{}) }).as_map()
-		if (hw['platform'] or { '' }).str() == 'iOS' {
-			return (m['identifier'] or { '' }).str()
+	devices := (result['devices'] or { json2.Any([]json2.Any{}) }).as_array()
+	// Real hardware first; simulators (also platform 'iOS', reality 'simulated') only if none is connected.
+	for want in ['physical', 'simulated'] {
+		for d in devices {
+			m := d.as_map()
+			hw := (m['hardwareProperties'] or { json2.Any(map[string]json2.Any{}) }).as_map()
+			if (hw['platform'] or { '' }).str() == 'iOS' && (hw['reality'] or { '' }).str() == want {
+				return (m['identifier'] or { '' }).str()
+			}
 		}
 	}
 	fail('no iOS device found — connect one (and enable Developer Mode), or pass --device <id>')
