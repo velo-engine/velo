@@ -1,24 +1,23 @@
 module render
 
 import gg
-import sokol.sgl
 import velo.core
 
-// Sprite batching: sprites without a shader (simple, sliced or tiled) are written straight into one open sokol_gl
+// Sprite batching: sprites without a shader (simple, sliced or tiled) are written straight into one open
 // quad list per texture, with their corners transformed by the node matrix. gg.draw_image_with_config costs a pipeline
 // load, a texture switch and a begin/end per sprite, plus a matrix push and rotate for rotated sprites, which also
-// stops sokol_gl from merging them into one draw. Here consecutive sprites on the same texture (an atlas page, see
+// stops gg from merging them into one draw. Here consecutive sprites on the same texture (an atlas page, see
 // atlas.v) are one draw whatever their rotation, scale or flip.
 //
-// While a run is open nothing else may draw through gg or sgl: everything else in the renderer calls
+// While a run is open nothing else may draw through gg: everything else in the renderer calls
 // flush_sprites() first (draw_node for other components, set_scissor, apply_lighting, the end of draw_tree).
 
-// sokol_gl's buffers, for gg's context too. With the defaults (131072 vertices = 32768 quads, 32768 draws) a frame
-// that needed more drew nothing at all: sokol_gl skips the whole frame once a buffer is full. This is 131072 quads.
-// One vertex is ~24 bytes, kept twice (CPU + GPU).
-// sokol_gl.h only sets its defaults when these are not defined.
-#flag -D_SGL_DEFAULT_MAX_VERTICES=524288
-#flag -D_SGL_DEFAULT_MAX_COMMANDS=65536
+// Room for one frame, for each render context (see layers.c.v). gg's own context holds 131072 vertices; a quad takes
+// six, and what does not fit is dropped. This is 87381 quads for the world and half of that for the HUD layer.
+const world_max_vertices = 524288
+const world_max_commands = 65536
+const hud_max_vertices = 262144
+const hud_max_commands = 32768
 
 struct SpriteBatch {
 mut:
@@ -65,12 +64,12 @@ fn (mut r Renderer) batch_sprite(s &Sprite, m core.Affine2, img_id int, fx f32, 
 		return
 	}
 	r.batch_use(img_id, img)
-	k := r.ctx.scale // gg draws in window points; sokol_gl works in framebuffer pixels
-	sgl.c4b(s.color.r, s.color.g, s.color.b, s.color.a)
-	sgl.v2f_t2f(ax * k, ay * k, u0, v0)
-	sgl.v2f_t2f(bx * k, by * k, u1, v0)
-	sgl.v2f_t2f(cx * k, cy * k, u1, v1)
-	sgl.v2f_t2f(dx * k, dy * k, u0, v1)
+	k := r.ctx.scale // gg draws in window points; the render context works in framebuffer pixels
+	r.ctx.r.c4b(s.color.r, s.color.g, s.color.b, s.color.a)
+	r.ctx.r.v2f_t2f(ax * k, ay * k, u0, v0)
+	r.ctx.r.v2f_t2f(bx * k, by * k, u1, v0)
+	r.ctx.r.v2f_t2f(cx * k, cy * k, u1, v1)
+	r.ctx.r.v2f_t2f(dx * k, dy * k, u0, v1)
 }
 
 // batch_sliced draws a sliced or tiled sprite (no shader) into the open run, so it batches with plain sprites on
@@ -103,15 +102,15 @@ fn (mut r Renderer) batch_sliced(s &Sprite, m core.Affine2, img_id int, ox int, 
 	ih := f32(img.height)
 	fox, foy := f32(ox), f32(oy)
 	k := r.ctx.scale
-	sgl.c4b(s.color.r, s.color.g, s.color.b, s.color.a)
+	r.ctx.r.c4b(s.color.r, s.color.g, s.color.b, s.color.a)
 	for q in qs.quads {
 		u0, v0 := (q.u0 + fox) / iw, (q.v0 + foy) / ih
 		u1, v1 := (q.u1 + fox) / iw, (q.v1 + foy) / ih
 		x0, y0, x1, y1 := q.x, q.y, q.x + q.w, q.y + q.h
-		sgl.v2f_t2f((m.a * x0 + m.c * y0 + m.tx) * k, (m.b * x0 + m.d * y0 + m.ty) * k, u0, v0)
-		sgl.v2f_t2f((m.a * x1 + m.c * y0 + m.tx) * k, (m.b * x1 + m.d * y0 + m.ty) * k, u1, v0)
-		sgl.v2f_t2f((m.a * x1 + m.c * y1 + m.tx) * k, (m.b * x1 + m.d * y1 + m.ty) * k, u1, v1)
-		sgl.v2f_t2f((m.a * x0 + m.c * y1 + m.tx) * k, (m.b * x0 + m.d * y1 + m.ty) * k, u0, v1)
+		r.ctx.r.v2f_t2f((m.a * x0 + m.c * y0 + m.tx) * k, (m.b * x0 + m.d * y0 + m.ty) * k, u0, v0)
+		r.ctx.r.v2f_t2f((m.a * x1 + m.c * y0 + m.tx) * k, (m.b * x1 + m.d * y0 + m.ty) * k, u1, v0)
+		r.ctx.r.v2f_t2f((m.a * x1 + m.c * y1 + m.tx) * k, (m.b * x1 + m.d * y1 + m.ty) * k, u1, v1)
+		r.ctx.r.v2f_t2f((m.a * x0 + m.c * y1 + m.tx) * k, (m.b * x0 + m.d * y1 + m.ty) * k, u0, v1)
 	}
 }
 
@@ -122,13 +121,13 @@ fn (mut r Renderer) batch_use(img_id int, img &gg.Image) {
 		return
 	}
 	r.flush_sprites()
-	sgl.load_pipeline(r.ctx.pipeline.alpha)
-	sgl.enable_texture()
-	sgl.texture(img.simg, img.ssmp)
-	sgl.begin_quads()
+	r.ctx.r.load_pipeline(r.ctx.pipeline.alpha)
+	r.ctx.r.enable_texture()
+	r.ctx.r.texture(img.simg, img.ssmp)
+	r.ctx.r.begin_quads()
 	r.batch.open = true
 	r.batch.img_id = img_id
-	r.draw_calls++ // one per run: what sokol_gl actually issues
+	r.draw_calls++ // one per run: what gg actually issues
 }
 
 @[inline]
@@ -145,15 +144,15 @@ fn max4(a f32, b f32, c f32, d f32) f32 {
 	return if ab > cd { ab } else { cd }
 }
 
-// check_sgl_overflow warns (once) when this frame ran out of sokol_gl space: sokol_gl then draws nothing that frame.
-fn (mut r Renderer) check_sgl_overflow() {
-	if r.sgl_warned {
+// check_overflow warns (once) when this frame ran out of vertices or draws: the rest of it is then not drawn.
+fn (mut r Renderer) check_overflow() {
+	if r.overflow_warned {
 		return
 	}
-	err := sgl.error()
+	err := r.ctx.r.error()
 	if err in [.vertices_full, .commands_full, .uniforms_full] {
-		eprintln('[render] sokol_gl ${err}: the frame was not drawn (too many quads; see batch.v)')
-		r.sgl_warned = true
+		eprintln('[render] ${err}: part of the frame was not drawn (too many quads; see batch.v)')
+		r.overflow_warned = true
 	}
 }
 
@@ -162,7 +161,7 @@ fn (mut r Renderer) flush_sprites() {
 	if !r.batch.open {
 		return
 	}
-	sgl.end()
-	sgl.disable_texture()
+	r.ctx.r.end()
+	r.ctx.r.disable_texture()
 	r.batch.open = false
 }

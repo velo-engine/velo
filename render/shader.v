@@ -1,7 +1,7 @@
 module render
 
 import sokol.gfx
-import sokol.sgl
+import gg.render as ggr
 import velo.core
 import velo.assets
 
@@ -32,7 +32,7 @@ pub enum ShaderLang {
 	msl       // Metal (macOS, iOS)
 }
 
-// shader_sources wraps the effect in a vertex + fragment shader pair for `lang`, compatible with sokol_gl's
+// shader_sources wraps the effect in a vertex + fragment shader pair for `lang`, compatible with gg.render's
 // vertex layout and uniform block (mvp + texture matrix; the texture matrix carries the built-ins, see
 // shader_uniforms).
 pub fn shader_sources(effect string, lang ShaderLang) !(string, string) {
@@ -133,8 +133,7 @@ vertex velo_vs_out main0(velo_vs_in in [[stage_in]], constant vs_params& u [[buf
 // msl_fs: Metal has no globals, so the effect becomes the body of a struct whose members are the built-ins
 // (its functions are member functions and see them); GLSL's names map to Metal's with typedefs and helpers.
 fn msl_fs(effect string) string {
-	return
-		'#include <metal_stdlib>
+	return '#include <metal_stdlib>
 using namespace metal;
 typedef float2 vec2;
 typedef float3 vec3;
@@ -199,11 +198,12 @@ fragment float4 main0(velo_fs_in in [[stage_in]], texture2d<float> tex [[texture
 '
 }
 
-// shader_uniforms packs the built-ins into a column-major 4x4 matrix (sokol_gl's texture matrix):
+// shader_uniforms packs the built-ins into a column-major 4x4 matrix (gg's texture matrix):
 // column 0 = TIME, TEXTURE_SIZE; 1 = PARAMS; 2 = PARAM_COLOR; 3 = FRAME_RECT.
 pub fn shader_uniforms(time f32, tex_w f32, tex_h f32, params core.Vec2, color core.Color, frame_rect [4]f32) []f32 {
 	return [time, tex_w, tex_h, 0, params.x, params.y, 0, 0, f32(color.r) / 255, f32(color.g) / 255,
-		f32(color.b) / 255, f32(color.a) / 255, frame_rect[0], frame_rect[1], frame_rect[2], frame_rect[3]]
+		f32(color.b) / 255, f32(color.a) / 255, frame_rect[0], frame_rect[1], frame_rect[2],
+		frame_rect[3]]
 }
 
 // shader_time: TIME for a node — the scene's game time, or its real time under an `unscaled_time` node.
@@ -225,7 +225,7 @@ pub fn shader_time(n &core.Node) f32 {
 
 struct GpuShader {
 	shd     gfx.Shader
-	pip     sgl.Pipeline
+	pip     ggr.Pipeline
 	version int
 	ok      bool // false: failed to compile (not retried until the file changes)
 }
@@ -241,14 +241,14 @@ fn backend_lang() ?ShaderLang {
 
 // pipeline_for compiles the shader on first use, and again when the file changes (hot reload).
 // none = it does not compile (the error is printed once); the sprite is then drawn without it.
-fn (mut r Renderer) pipeline_for(s &assets.Shader) ?sgl.Pipeline {
+fn (mut r Renderer) pipeline_for(s &assets.Shader) ?ggr.Pipeline {
 	if g := r.shaders[s.id] {
 		if g.version == s.version {
 			return if g.ok { g.pip } else { none }
 		}
 		r.release_shader(s.id)
 	}
-	g := make_gpu_shader(s) or {
+	g := r.make_gpu_shader(s) or {
 		eprintln('[render] shader ${s.path}: ${err}')
 		r.shaders[s.id] = GpuShader{
 			version: s.version
@@ -259,7 +259,7 @@ fn (mut r Renderer) pipeline_for(s &assets.Shader) ?sgl.Pipeline {
 	return g.pip
 }
 
-fn make_gpu_shader(s &assets.Shader) !GpuShader {
+fn (r &Renderer) make_gpu_shader(s &assets.Shader) !GpuShader {
 	lang := backend_lang() or {
 		return error('not supported by the ${gfx.query_backend()} backend')
 	}
@@ -277,7 +277,7 @@ fn make_gpu_shader(s &assets.Shader) !GpuShader {
 		desc.vs.entry = c'main0'
 		desc.fs.entry = c'main0'
 	}
-	desc.vs.uniform_blocks[0].size = 128 // mvp + texture matrix, as sokol_gl fills it
+	desc.vs.uniform_blocks[0].size = 128 // mvp + texture matrix, as gg.render fills it
 	desc.vs.uniform_blocks[0].uniforms[0].name = c'vs_params'
 	desc.vs.uniform_blocks[0].uniforms[0].@type = .float4
 	desc.vs.uniform_blocks[0].uniforms[0].array_count = 8
@@ -298,7 +298,6 @@ fn make_gpu_shader(s &assets.Shader) !GpuShader {
 	mut pd := gfx.PipelineDesc{}
 	unsafe { vmemset(&pd, 0, int(sizeof(pd))) }
 	pd.label = c'velo-shader-pipeline'
-	pd.shader = shd
 	pd.colors[0] = gfx.ColorTargetState{
 		blend: gfx.BlendState{
 			enabled:        true
@@ -308,7 +307,7 @@ fn make_gpu_shader(s &assets.Shader) !GpuShader {
 	}
 	return GpuShader{
 		shd:     shd
-		pip:     sgl.make_pipeline(&pd)
+		pip:     r.ctx.r.make_pipeline_with_shader(pd, shd)
 		version: s.version
 		ok:      true
 	}
@@ -317,7 +316,7 @@ fn make_gpu_shader(s &assets.Shader) !GpuShader {
 fn (mut r Renderer) release_shader(id string) {
 	if g := r.shaders[id] {
 		if g.ok {
-			sgl.destroy_pipeline(g.pip)
+			r.ctx.r.destroy_pipeline(g.pip)
 			gfx.destroy_shader(g.shd)
 		}
 		r.shaders.delete(id)

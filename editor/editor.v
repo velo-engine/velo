@@ -1,7 +1,6 @@
 module editor
 
 import gg
-import sokol.sgl
 import time
 import velo.core
 import velo.assets
@@ -280,11 +279,11 @@ fn on_frame(mut e Editor) {
 	}
 	e.fly3(dt)
 
+	e.renderer.use_world_layer()
 	e.ctx.begin()
-	// sokol_gl's default pipeline writes depth, which would hide the 3D pass under the panels' fills: draw the
+	// gg's default pipeline writes depth, which would hide the 3D pass under the panels' fills: draw the
 	// whole 2D UI with the alpha pipeline (no depth writes) instead
-	sgl.load_pipeline(e.ctx.pipeline.alpha)
-	render.use_world_layer()
+	e.ctx.r.load_pipeline(e.ctx.pipeline.alpha)
 	e.pass3 = Pass3{}
 	e.ui.layer = 0
 	e.ui.modal = e.modal != .none

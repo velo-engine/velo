@@ -2,7 +2,6 @@ module render
 
 import gg
 import math
-import sokol.sgl
 import velo.core
 import velo.assets
 
@@ -40,10 +39,10 @@ pub mut:
 	rules        assets.AssetRef[assets.TextAsset]
 	terrain      []int
 	tex          &assets.Texture = unsafe { nil } @[hide]
-	loaded       string          @[hide]
-	rule_set     &TileRules = unsafe { nil }      @[hide]
-	rules_hash   u64             @[hide]
-	rules_failed bool            @[hide]
+	loaded       string                      @[hide]
+	rule_set     &TileRules = unsafe { nil } @[hide]
+	rules_hash   u64                         @[hide]
+	rules_failed bool                        @[hide]
 	// Counts changes of the cells; a TileMapCollider rebuilds its boxes when it differs from what it built.
 	revision int @[hide]
 }
@@ -163,13 +162,11 @@ fn (tm &TileMap) shifted(i int) bool {
 pub fn (tm &TileMap) neighbors(col int, row int) [][]int {
 	match tm.tile_layout() {
 		.orthogonal, .isometric {
-			return [[col + 1, row], [col - 1, row], [col, row + 1],
-				[col, row - 1]]
+			return [[col + 1, row], [col - 1, row], [col, row + 1], [col, row - 1]]
 		}
 		.staggered, .hex_pointy {
 			d := if tm.shifted(row) { 1 } else { -1 } // the rows above and below touch columns col and col + d
-			mut out := [[col, row - 1], [col + d, row - 1], [col, row + 1],
-				[col + d, row + 1]]
+			mut out := [[col, row - 1], [col + d, row - 1], [col, row + 1], [col + d, row + 1]]
 			if tm.tile_layout() == .hex_pointy {
 				out << [col + 1, row]
 				out << [col - 1, row]
@@ -178,8 +175,8 @@ pub fn (tm &TileMap) neighbors(col int, row int) [][]int {
 		}
 		.hex_flat {
 			d := if tm.shifted(col) { 1 } else { -1 }
-			return [[col, row - 1], [col, row + 1], [col - 1, row],
-				[col - 1, row + d], [col + 1, row], [col + 1, row + d]]
+			return [[col, row - 1], [col, row + 1], [col - 1, row], [col - 1, row + d], [col + 1,
+				row], [col + 1, row + d]]
 		}
 	}
 }
@@ -333,22 +330,20 @@ fn (tm &TileMap) tile_outline(cs core.Vec2) []core.Vec2 {
 	w, h := cs.x, cs.y
 	match tm.tile_layout() {
 		.orthogonal {
-			return [core.vec2(0, 0), core.vec2(w, 0), core.vec2(w, h),
-				core.vec2(0, h)]
+			return [core.vec2(0, 0), core.vec2(w, 0), core.vec2(w, h), core.vec2(0, h)]
 		}
 		.isometric, .staggered {
-			return [core.vec2(w / 2, 0), core.vec2(w, h / 2),
-				core.vec2(w / 2, h), core.vec2(0, h / 2)]
+			return [core.vec2(w / 2, 0), core.vec2(w, h / 2), core.vec2(w / 2, h), core.vec2(0, h / 2)]
 		}
 		.hex_pointy {
 			a := (h - tm.hex_edge(cs)) / 2
-			return [core.vec2(w / 2, 0), core.vec2(w, a), core.vec2(w, h - a),
-				core.vec2(w / 2, h), core.vec2(0, h - a), core.vec2(0, a)]
+			return [core.vec2(w / 2, 0), core.vec2(w, a), core.vec2(w, h - a), core.vec2(w / 2, h),
+				core.vec2(0, h - a), core.vec2(0, a)]
 		}
 		.hex_flat {
 			a := (w - tm.hex_edge(cs)) / 2
-			return [core.vec2(a, 0), core.vec2(w - a, 0), core.vec2(w, h / 2),
-				core.vec2(w - a, h), core.vec2(a, h), core.vec2(0, h / 2)]
+			return [core.vec2(a, 0), core.vec2(w - a, 0), core.vec2(w, h / 2), core.vec2(w - a, h),
+				core.vec2(a, h), core.vec2(0, h / 2)]
 		}
 	}
 }
@@ -519,8 +514,7 @@ pub fn (tm &TileMap) cell_center(col int, row int) core.Vec2 {
 // debug_outline: the map's border, so an empty map (or one without a tileset) is visible and clickable in the editor.
 pub fn (tm &TileMap) debug_outline() []core.Vec2 {
 	x, y, w, h := tm.local_rect()
-	return [core.vec2(x, y), core.vec2(x + w, y), core.vec2(x + w, y + h),
-		core.vec2(x, y + h)]
+	return [core.vec2(x, y), core.vec2(x + w, y), core.vec2(x + w, y + h), core.vec2(x, y + h)]
 }
 
 pub fn (tm &TileMap) debug_color() core.Color {
@@ -560,10 +554,10 @@ fn (mut r Renderer) draw_tilemap(tm &TileMap, m core.Affine2) {
 	eu, ev := f32(0.01) / tw, f32(0.01) / th
 	s := r.ctx.scale
 	col := tm.color
-	sgl.load_pipeline(r.ctx.pipeline.alpha)
-	sgl.enable_texture()
-	sgl.texture(img.simg, img.ssmp)
-	sgl.begin_quads()
+	r.ctx.r.load_pipeline(r.ctx.pipeline.alpha)
+	r.ctx.r.enable_texture()
+	r.ctx.r.texture(img.simg, img.ssmp)
+	r.ctx.r.begin_quads()
 	for i in sc.cells {
 		c, row := i % tm.columns, i / tm.columns
 		t0 := tm.get(c, row)
@@ -583,13 +577,13 @@ fn (mut r Renderer) draw_tilemap(tm &TileMap, m core.Affine2) {
 		b := m.apply(core.vec2(x + cs.x, y))
 		d := m.apply(core.vec2(x + cs.x, y + cs.y))
 		e := m.apply(core.vec2(x, y + cs.y))
-		sgl.v2f_t2f_c4b(a.x * s, a.y * s, u0, v0, col.r, col.g, col.b, col.a)
-		sgl.v2f_t2f_c4b(b.x * s, b.y * s, u1, v0, col.r, col.g, col.b, col.a)
-		sgl.v2f_t2f_c4b(d.x * s, d.y * s, u1, v1, col.r, col.g, col.b, col.a)
-		sgl.v2f_t2f_c4b(e.x * s, e.y * s, u0, v1, col.r, col.g, col.b, col.a)
+		r.ctx.r.v2f_t2f_c4b(a.x * s, a.y * s, u0, v0, col.r, col.g, col.b, col.a)
+		r.ctx.r.v2f_t2f_c4b(b.x * s, b.y * s, u1, v0, col.r, col.g, col.b, col.a)
+		r.ctx.r.v2f_t2f_c4b(d.x * s, d.y * s, u1, v1, col.r, col.g, col.b, col.a)
+		r.ctx.r.v2f_t2f_c4b(e.x * s, e.y * s, u0, v1, col.r, col.g, col.b, col.a)
 	}
-	sgl.end()
-	sgl.disable_texture()
+	r.ctx.r.end()
+	r.ctx.r.disable_texture()
 	r.draw_calls++
 }
 
@@ -626,16 +620,16 @@ pub fn (mut r Renderer) draw_tile_ghost(tm &TileMap, m core.Affine2, tile int, x
 	b := m.apply(core.vec2(x + w, y))
 	d := m.apply(core.vec2(x + w, y + h))
 	e := m.apply(core.vec2(x, y + h))
-	sgl.load_pipeline(r.ctx.pipeline.alpha)
-	sgl.enable_texture()
-	sgl.texture(img.simg, img.ssmp)
-	sgl.begin_quads()
-	sgl.v2f_t2f_c4b(a.x * s, a.y * s, u0, v0, c.r, c.g, c.b, c.a)
-	sgl.v2f_t2f_c4b(b.x * s, b.y * s, u1, v0, c.r, c.g, c.b, c.a)
-	sgl.v2f_t2f_c4b(d.x * s, d.y * s, u1, v1, c.r, c.g, c.b, c.a)
-	sgl.v2f_t2f_c4b(e.x * s, e.y * s, u0, v1, c.r, c.g, c.b, c.a)
-	sgl.end()
-	sgl.disable_texture()
+	r.ctx.r.load_pipeline(r.ctx.pipeline.alpha)
+	r.ctx.r.enable_texture()
+	r.ctx.r.texture(img.simg, img.ssmp)
+	r.ctx.r.begin_quads()
+	r.ctx.r.v2f_t2f_c4b(a.x * s, a.y * s, u0, v0, c.r, c.g, c.b, c.a)
+	r.ctx.r.v2f_t2f_c4b(b.x * s, b.y * s, u1, v0, c.r, c.g, c.b, c.a)
+	r.ctx.r.v2f_t2f_c4b(d.x * s, d.y * s, u1, v1, c.r, c.g, c.b, c.a)
+	r.ctx.r.v2f_t2f_c4b(e.x * s, e.y * s, u0, v1, c.r, c.g, c.b, c.a)
+	r.ctx.r.end()
+	r.ctx.r.disable_texture()
 }
 
 // ---------- Assets ----------

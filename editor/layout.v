@@ -38,8 +38,8 @@ fn render_rect(r Rect) render.Rect {
 }
 
 // use_overlay_layer: what is drawn from here on goes over the 3D pass (gizmos, panels, menus).
-fn use_overlay_layer() {
-	render.use_hud_layer()
+fn (mut e Editor) use_overlay_layer() {
+	e.renderer.use_hud_layer()
 }
 
 fn (mut e Editor) layout_and_draw() {
@@ -62,7 +62,7 @@ fn (mut e Editor) layout_and_draw() {
 	} else {
 		e.draw_scene_view(e.view_rect)
 	}
-	use_overlay_layer()
+	e.use_overlay_layer()
 	e.ui.reset_clip()
 	e.draw_view_bar(e.view_bar)
 	e.draw_hierarchy(Rect{0, body_y, e.left_w, hier_h})
@@ -81,13 +81,14 @@ fn (mut e Editor) layout_and_draw() {
 // end_frame_pass ends gg's frame by hand: the 2D world (layer 0), the queued 3D view, then the overlays and
 // panels (layer 1) — like velo.app does for games with a 3D world.
 fn (mut e Editor) end_frame_pass() {
+	e.renderer.flush_text()
 	pass := gg.create_default_pass(e.ctx.clear_pass)
 	gfx.begin_pass(&pass)
-	render.draw_layer(0)
+	e.renderer.draw_world_layer()
 	if e.pass3.scene != unsafe { nil } && e.r3d != unsafe { nil } {
 		e.r3d.draw_view(e.pass3.scene, e.pass3.opts)
 	}
-	render.draw_layer(1)
+	e.renderer.draw_hud_layer()
 	gfx.end_pass()
 	gfx.commit()
 }

@@ -26,7 +26,7 @@ fn (mut t TextCopies) add(dx f32, dy f32, c gg.Color) {
 	}
 	t.dx[t.n] = dx
 	t.dy[t.n] = dy
-	// sfons_rgba packing
+	// rgba packing, r in the low byte
 	t.col[t.n] = u32(c.r) | (u32(c.g) << 8) | (u32(c.b) << 16) | (u32(c.a) << 24)
 	t.n++
 }
