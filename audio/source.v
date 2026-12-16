@@ -25,14 +25,14 @@ pub mut:
 	pitch         f32 = 1
 	looping       bool
 	play_on_start bool   = true
-	bus           string = 'sfx' @[choices: 'sfx|music|ui|voice']
+	bus           string = 'sfx' @['choices: sfx|music|ui|voice']
 	// Spatial: silent beyond `range` world units from the listener (the camera center, or the screen center).
 	spatial bool
 	range   f32 = 800
 	// Stop over this many seconds instead of cutting off (stop() and when the node is destroyed).
 	fade_out f32
-	loaded   &assets.AudioClip = unsafe { nil } @[hide]
-	voice    VoiceId           @[hide]
+	loaded   &assets.AudioClip = unsafe { nil } @['hide']
+	voice    VoiceId           @['hide']
 }
 
 pub fn (mut s AudioSource) on_load() {

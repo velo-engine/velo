@@ -23,7 +23,7 @@ mut:
 pub struct Particles3D {
 	core.Component
 pub mut:
-	preset          string = 'none' @[choices: 'none|fire|smoke|sparkle|magic|dust|explosion|fireflies|portal|snow|rain|heal|embers']
+	preset          string = 'none' @['choices: none|fire|smoke|sparkle|magic|dust|explosion|fireflies|portal|snow|rain|heal|embers']
 	emitting        bool   = true
 	rate            f32    = 20 // particles per second
 	burst           int // emitted at once when the component starts (and by `emit`)
@@ -41,8 +41,8 @@ pub mut:
 	color_start     core.Color = core.white
 	color_alt       core.Color = core.white // each particle starts between color_start and color_alt
 	color_end       core.Color = core.rgba(255, 255, 255, 0)
-	shape           string     = 'soft' @[choices: 'soft|spark|star|ring|smoke|square']
-	emit_shape      string     = 'point' @[choices: 'point|sphere|ring|box|disc']
+	shape           string     = 'soft' @['choices: soft|spark|star|ring|smoke|square']
+	emit_shape      string     = 'point' @['choices: point|sphere|ring|box|disc']
 	radius          f32        = 0.5
 	box             core.Vec3  = core.Vec3{1, 1, 1}
 	additive        bool       = true
@@ -52,10 +52,10 @@ pub mut:
 	local bool
 	// Emit from `offset` relative to the node.
 	offset    core.Vec3
-	particles []Particle3D @[hide]
-	acc       f32          @[hide]
-	applied   bool         @[hide]
-	origin    core.Mat4 = core.Mat4.identity()    @[hide]
+	particles []Particle3D @['hide']
+	acc       f32          @['hide']
+	applied   bool         @['hide']
+	origin    core.Mat4 = core.Mat4.identity()    @['hide']
 }
 
 pub fn (mut p Particles3D) on_load() {
@@ -486,7 +486,7 @@ pub mut:
 	min_distance f32  = 0.05
 	additive     bool = true
 	emitting     bool = true
-	points       []TrailPoint @[hide]
+	points       []TrailPoint @['hide']
 }
 
 pub fn (mut t Trail3D) update(dt f32) {

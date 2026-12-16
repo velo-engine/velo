@@ -10,7 +10,7 @@ pub struct TouchMarkers {
 pub mut:
 	size  f32        = 70
 	color core.Color = core.rgba(255, 230, 120, 90)
-	marks map[u64]&core.Node @[hide]
+	marks map[u64]&core.Node @['hide']
 }
 
 pub fn (mut m TouchMarkers) update(dt f32) {

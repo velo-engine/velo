@@ -441,7 +441,7 @@ fn (g &Gen) field_spec(t ast.Type) string {
 	}
 }
 
-// choices_of reads `@[choices: 'a|b|c']`.
+// choices_of reads `@['choices: a|b|c']`.
 fn choices_of(attrs []ast.Attr) []string {
 	for a in attrs {
 		if a.name == 'choices' {

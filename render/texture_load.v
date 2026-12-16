@@ -8,9 +8,9 @@ import velo.webp
 #flag -I @VEXEROOT/thirdparty/stb_image
 #include "@VMODROOT/render/image_decode_impl.c"
 
-fn C.velo_image_decode(data &u8, len int, w &int, h &int) &u8
+fn C.velo_image_decode(data &u8, len int, w &i32, h &i32) &u8
 fn C.velo_image_error() &char
-fn C.velo_image_alloc(size usize) voidptr
+fn C.velo_image_alloc(size uint) voidptr
 fn C.velo_image_free(p voidptr)
 
 // DecodedImage — RGBA pixels decoded off the main thread (see decode_image), waiting to be uploaded by adopt_image.
@@ -43,7 +43,7 @@ pub fn decode_image_bytes(bytes []u8, name string) !DecodedImage {
 	if webp.is_webp(bytes) {
 		// stb_image has no WebP: decode with velo.webp (lossless VP8L), then copy into C memory like the rest
 		img := webp.decode(bytes)!
-		buf := C.velo_image_alloc(usize(img.rgba.len))
+		buf := C.velo_image_alloc(uint(img.rgba.len))
 		if buf == unsafe { nil } {
 			return error('out of memory decoding "${name}"')
 		}
@@ -53,7 +53,7 @@ pub fn decode_image_bytes(bytes []u8, name string) !DecodedImage {
 	if bytes.len == 0 {
 		return error('image file "${name}" is empty')
 	}
-	mut w, mut h := 0, 0
+	mut w, mut h := i32(0), i32(0)
 	data := C.velo_image_decode(bytes.data, bytes.len, &w, &h)
 	if data == unsafe { nil } {
 		return error('cannot decode "${name}": ${unsafe { cstring_to_vstring(C.velo_image_error()) }}')

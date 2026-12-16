@@ -41,5 +41,5 @@ r.get('PlayerController')       // ComponentType?
 
 ## Attributes on fields
 
-- `@[hide]`: not serialized.
-- `@[choices: 'a|b']`: a fixed set of values (shown as buttons in the editor).
+- `@['hide']`: not serialized.
+- `@['choices: a|b']`: a fixed set of values (shown as buttons in the editor).

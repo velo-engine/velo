@@ -53,10 +53,10 @@ pub mut:
 	graph assets.AssetRef[assets.TextAsset] // the .anim file
 	speed f32 = 1 // time scale of every state
 	// Called for each `event=` the clips pass (instead of polling take_events).
-	on_event fn (name string) = unsafe { nil } @[hide]
-	machine  &core.AnimGraph  = unsafe { nil }  @[hide]
-	hash     u64              @[hide]
-	failed   bool             @[hide]
+	on_event fn (name string) = unsafe { nil } @['hide']
+	machine  &core.AnimGraph  = unsafe { nil }  @['hide']
+	hash     u64              @['hide']
+	failed   bool             @['hide']
 }
 
 pub fn (mut a Animator) on_load() {

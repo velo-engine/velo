@@ -44,20 +44,20 @@ pub mut:
 	limit_min Vec2
 	limit_max Vec2
 	// Current shake, see shake().
-	shake_strength f32  @[hide]
-	shake_time     f32  @[hide]
-	shake_duration f32  @[hide]
-	shake_offset   Vec2 @[hide]
-	registered     bool @[hide]
-	look_velocity  Vec2 @[hide] // smoothed velocity of the target
-	last_target    Vec2 @[hide]
-	has_last       bool @[hide]
-	fit_zoom       f32  @[hide] // 0 = not fitting; else the zoom currently used
-	zoom_from      f32  @[hide]
-	zoom_goal      f32  @[hide]
-	zoom_time      f32  @[hide]
-	zoom_duration  f32  @[hide]
-	zoom_ease      Ease @[hide]
+	shake_strength f32  @['hide']
+	shake_time     f32  @['hide']
+	shake_duration f32  @['hide']
+	shake_offset   Vec2 @['hide']
+	registered     bool @['hide']
+	look_velocity  Vec2 @['hide'] // smoothed velocity of the target
+	last_target    Vec2 @['hide']
+	has_last       bool @['hide']
+	fit_zoom       f32  @['hide'] // 0 = not fitting; else the zoom currently used
+	zoom_from      f32  @['hide']
+	zoom_goal      f32  @['hide']
+	zoom_time      f32  @['hide']
+	zoom_duration  f32  @['hide']
+	zoom_ease      Ease @['hide']
 }
 
 pub fn (mut c Camera) on_load() {

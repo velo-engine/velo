@@ -21,7 +21,7 @@ pub mut:
 	ambient Color = rgba(40, 40, 60, 255)
 	// The light map is 1/resolution of the screen size: 4 = quarter size (soft and cheap), 1 = full size.
 	resolution int = 4
-	registered bool @[hide]
+	registered bool @['hide']
 }
 
 pub fn (mut l Lighting) on_load() {
@@ -47,10 +47,10 @@ pub mut:
 	color      Color  = white
 	intensity  f32    = 1   // above 1 burns brighter (the light is drawn more than once)
 	radius     f32    = 200 // world units
-	kind       string = 'point' @[choices: 'point|spot']
+	kind       string = 'point' @['choices: point|spot']
 	cone       f32    = 90 // spot: the full opening angle, degrees
 	flicker    f32 // 0..1: how much the intensity wobbles (torches, candles)
-	registered bool @[hide]
+	registered bool @['hide']
 }
 
 pub fn (mut l Light2D) on_load() {

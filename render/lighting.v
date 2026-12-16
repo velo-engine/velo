@@ -116,7 +116,7 @@ fn make_light_texture(cone f32) gfx.Image {
 	d.label = c'velo-light-texture'
 	d.data.subimage[0][0] = gfx.Range{
 		ptr:  px.data
-		size: usize(px.len)
+		size: uint(px.len)
 	}
 	return gfx.make_image(&d)
 }

@@ -672,7 +672,9 @@ fn test_gamepad_dpad_and_the_ring_mesh() {
 	mut nav2 := nav
 	nav2.clear_focus()
 	assert nav2.meshes().len == 0
-	assert nav2.focus(s.find('UI/C')?)
+	ui_c := s.find('UI/C')? // not inside focus(): V 0.5.3 passes a wrong pointer for `f(x()?)`
+	ui := s.find('UI')?
+	assert nav2.focus(ui_c)
 	assert focus_name(nav2) == 'C'
-	assert !nav2.focus(s.find('UI')?) // no Button there
+	assert !nav2.focus(ui) // no Button there
 }

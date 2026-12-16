@@ -7,13 +7,13 @@ import velo.assets
 //
 // Supported field types: f32, f64, int, bool, string, []int, core.Vec2, core.Vec3, core.Color,
 // assets.AssetRef[Texture | SceneAsset | AudioClip | TextAsset | Font | Shader | Model].
-// Fields of other types (pointers, maps, ...) are skipped automatically. Hide a field with the @[hide] attribute:
+// Fields of other types (pointers, maps, ...) are skipped automatically. Hide a field with the @['hide'] attribute:
 //
-//   velocity core.Vec2 @[hide]
+//   velocity core.Vec2 @['hide']
 //
 // A string field limited to a few values lists them with @[choices] (checked on load, a picker in the editor):
 //
-//   draw_mode string = 'simple' @[choices: 'simple|sliced|tiled']
+//   draw_mode string = 'simple' @['choices: simple|sliced|tiled']
 
 // set_fields assigns values from the scene file into the struct. Unknown field -> error (catches typos).
 pub fn set_fields[T](mut obj T, props map[string]Value) ! {
@@ -136,10 +136,10 @@ pub:
 	type_name  string
 	asset_kind assets.AssetKind // asset kind accepted by an AssetRef[...] field (.unknown if not an AssetRef)
 	is_list    bool             // a []int field (any length, so not a Vec2/Color even with 2 or 4 values)
-	choices    []string         // allowed values of a string field (@[choices: 'a|b']), empty = any text
+	choices    []string         // allowed values of a string field (@['choices: a|b']), empty = any text
 }
 
-// choices_of reads the values of a `@[choices: 'a|b|c']` attribute (empty without one).
+// choices_of reads the values of a `@['choices: a|b|c']` attribute (empty without one).
 fn choices_of(attrs []string) []string {
 	for a in attrs {
 		if a.starts_with('choices:') {

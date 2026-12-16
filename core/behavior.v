@@ -333,10 +333,10 @@ fn (mut n BtRepeat) reset() {
 pub struct BehaviorTree {
 	Component
 pub mut:
-	tree       BtNode     @[hide]
-	has_tree   bool       @[hide]
-	blackboard Blackboard @[hide]
-	status     BtStatus   @[hide] // what the root returned last tick
+	tree       BtNode     @['hide']
+	has_tree   bool       @['hide']
+	blackboard Blackboard @['hide']
+	status     BtStatus   @['hide'] // what the root returned last tick
 }
 
 pub fn (mut b BehaviorTree) set_tree(t BtNode) {

@@ -13,8 +13,8 @@ pub struct Bob {
 pub mut:
 	amplitude f32 = 4
 	speed     f32 = 3
-	base_y    f32 @[hide]
-	phase     f32 @[hide]
+	base_y    f32 @['hide']
+	phase     f32 @['hide']
 }
 
 pub fn (mut b Bob) start() {

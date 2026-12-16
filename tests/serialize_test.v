@@ -10,7 +10,7 @@ pub mut:
 	max   int = 10
 	armor f32
 	tag   string
-	temp  int @[hide]
+	temp  int @['hide']
 }
 
 struct Look {
@@ -101,7 +101,7 @@ fn test_reflection_sets_and_dumps() {
 	})!
 	assert h.max == 7 && h.armor == 0.25
 	d := serialize.dump_fields(h)
-	assert 'temp' !in d // @[hide]
+	assert 'temp' !in d // @['hide']
 	assert d['max']!.to_text() == '7'
 	// nonexistent field -> clear error
 	serialize.set_fields(mut h, {

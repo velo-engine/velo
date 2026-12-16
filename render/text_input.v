@@ -28,13 +28,13 @@ pub mut:
 	password          bool
 	padding           f32  = 8
 	blur_on_submit    bool = true // Enter also stops editing
-	focused           bool         @[hide]
-	changed           bool         @[hide]
-	submitted         bool         @[hide]
-	caret             int          @[hide] // position in characters (runes)
-	blink             f32          @[hide]
-	scroll            f32          @[hide] // horizontal scroll of the text, node units (kept by the renderer)
-	font_data         &assets.Font = unsafe { nil } @[hide]
+	focused           bool         @['hide']
+	changed           bool         @['hide']
+	submitted         bool         @['hide']
+	caret             int          @['hide'] // position in characters (runes)
+	blink             f32          @['hide']
+	scroll            f32          @['hide'] // horizontal scroll of the text, node units (kept by the renderer)
+	font_data         &assets.Font = unsafe { nil } @['hide']
 }
 
 pub fn (mut t TextInput) on_load() {

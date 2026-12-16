@@ -12,7 +12,7 @@ pub struct PlayerController {
 pub mut:
 	speed      f32       = 220                 // serialized automatically; can be set in .scene files
 	bounds_max core.Vec2 = core.Vec2{936, 530}
-	velocity   core.Vec2 @[hide]               // @[hide]: not serialized
+	velocity   core.Vec2 @['hide']               // @['hide']: not serialized
 }
 
 pub fn (mut p PlayerController) update(dt f32) {
@@ -45,7 +45,7 @@ Reflection reads and writes every `pub mut` field, so these types are saved and 
 
 `f32`, `f64`, `int`, `bool`, `string`, `[]int`, `core.Vec2`, `core.Vec3`, `core.Color`, `assets.AssetRef[...]`.
 
-Use `@[hide]` to keep a field out of `.scene` files.
+Use `@['hide']` to keep a field out of `.scene` files.
 
 ## Common APIs
 
@@ -66,4 +66,4 @@ Use `@[hide]` to keep a field out of `.scene` files.
 ## Limitations
 
 - Components are registered by type. A component type must be registered before any scene that uses it is loaded.
-- Fields marked `@[hide]` are not saved; their values come from code each time.
+- Fields marked `@['hide']` are not saved; their values come from code each time.

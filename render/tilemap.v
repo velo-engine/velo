@@ -30,7 +30,7 @@ pub mut:
 	tile_size   core.Vec2 // cell size in world units; 0 = the tileset's frame size
 	anchor      core.Vec2 // (0,0) top-left corner of the map at the node, (0.5,0.5) centered
 	color       core.Color = core.white
-	layout      string     = 'orthogonal' @[choices: 'orthogonal|isometric|staggered|hex_pointy|hex_flat']
+	layout      string     = 'orthogonal' @['choices: orthogonal|isometric|staggered|hex_pointy|hex_flat']
 	stagger_odd bool       = true // staggered and hex layouts: shift the odd rows / columns (false: the even ones)
 	hex_side    f32   // hex layouts: edge length along the stagger axis, 0 = half the tile
 	tiles       []int // columns * rows frame indices, row by row; -1 = empty (missing entries are empty too)
@@ -38,13 +38,13 @@ pub mut:
 	// (0 = none) whose frame the rules pick from the neighbors.
 	rules        assets.AssetRef[assets.TextAsset]
 	terrain      []int
-	tex          &assets.Texture = unsafe { nil } @[hide]
-	loaded       string                      @[hide]
-	rule_set     &TileRules = unsafe { nil } @[hide]
-	rules_hash   u64                         @[hide]
-	rules_failed bool                        @[hide]
+	tex          &assets.Texture = unsafe { nil } @['hide']
+	loaded       string                      @['hide']
+	rule_set     &TileRules = unsafe { nil } @['hide']
+	rules_hash   u64                         @['hide']
+	rules_failed bool                        @['hide']
 	// Counts changes of the cells; a TileMapCollider rebuilds its boxes when it differs from what it built.
-	revision int @[hide]
+	revision int @['hide']
 }
 
 pub const no_tile = -1

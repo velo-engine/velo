@@ -33,7 +33,7 @@ pub struct Bench {
 pub mut:
 	frames int
 	t0     i64
-	label  &render.Label = unsafe { nil } @[hide]
+	label  &render.Label = unsafe { nil } @['hide']
 }
 
 pub fn (mut b Bench) start() {

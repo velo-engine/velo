@@ -232,15 +232,15 @@ pub mut:
 	hover_color    core.Color = core.rgba(225, 225, 225, 255)
 	pressed_color  core.Color = core.rgba(170, 170, 170, 255)
 	disabled_color core.Color = core.rgba(140, 140, 140, 180)
-	hovered        bool           @[hide]
-	pressed        bool           @[hide]
-	pointer        u64            @[hide] // the pointer (Input.pointers) holding the button down
-	clicked        bool           @[hide]
-	focused        bool           @[hide] // has the keyboard / gamepad focus (set by UINav): drawn like hovered
-	pending_click  bool           @[hide] // a press() waiting for the next update
-	handlers       []ClickHandler @[hide]
-	base_color     core.Color     @[hide] // the target's color before tinting
-	has_base       bool           @[hide]
+	hovered        bool           @['hide']
+	pressed        bool           @['hide']
+	pointer        u64            @['hide'] // the pointer (Input.pointers) holding the button down
+	clicked        bool           @['hide']
+	focused        bool           @['hide'] // has the keyboard / gamepad focus (set by UINav): drawn like hovered
+	pending_click  bool           @['hide'] // a press() waiting for the next update
+	handlers       []ClickHandler @['hide']
+	base_color     core.Color     @['hide'] // the target's color before tinting
+	has_base       bool           @['hide']
 }
 
 pub fn (mut b Button) on_click(f ClickHandler) {
@@ -345,7 +345,7 @@ pub mut:
 	// Keeps `is_on` in step with a true/false value of the saved data (`scene.store`), both ways: the toggle shows it
 	// and a click writes it. A missing key leaves the toggle as it is until the first click.
 	bind    string
-	changed bool @[hide] // true for the frame `is_on` changed through a click
+	changed bool @['hide'] // true for the frame `is_on` changed through a click
 }
 
 pub fn (mut t Toggle) on_load() {
@@ -393,7 +393,7 @@ pub struct ProgressBar {
 pub mut:
 	progress f32 = 0.5
 	// 'vertical' fills bottom to top, 'radial' around a circle
-	direction   string = 'horizontal' @[choices: 'horizontal|vertical|radial']
+	direction   string = 'horizontal' @['choices: horizontal|vertical|radial']
 	reverse     bool // fill right to left / top to bottom / counter-clockwise
 	thickness   f32  // radial: the ring's width; 0 = a full pie
 	start_angle f32  // radial: where the fill starts, degrees clockwise from the top
@@ -473,11 +473,11 @@ pub mut:
 	deceleration f32  = 4    // how fast the inertia slows down
 	elastic      bool = true // allow dragging past the edges, then spring back
 	wheel_speed  f32  = 40   // pixels per wheel step
-	dragging     bool      @[hide]
-	velocity     core.Vec2 @[hide]
-	tracking     bool      @[hide] // mouse went down inside the viewport, not yet a drag
-	press_pos    core.Vec2 @[hide] // viewport space
-	last_pos     core.Vec2 @[hide]
+	dragging     bool      @['hide']
+	velocity     core.Vec2 @['hide']
+	tracking     bool      @['hide'] // mouse went down inside the viewport, not yet a drag
+	press_pos    core.Vec2 @['hide'] // viewport space
+	last_pos     core.Vec2 @['hide']
 }
 
 pub fn (mut s ScrollView) content_node() ?&core.Node {
@@ -647,11 +647,11 @@ pub mut:
 	floating  bool   = true // the base jumps under the thumb where it lands, and goes back when released
 	base      string = 'Base'
 	knob      string = 'Base/Knob'
-	value     core.Vec2 @[hide]
-	held      bool      @[hide]
-	pointer   u64       @[hide]
-	rest      core.Vec2 @[hide] // the base's position when the stick is not held
-	has_rest  bool      @[hide]
+	value     core.Vec2 @['hide']
+	held      bool      @['hide']
+	pointer   u64       @['hide']
+	rest      core.Vec2 @['hide'] // the base's position when the stick is not held
+	has_rest  bool      @['hide']
 }
 
 pub fn (mut j Joystick) start() {
@@ -829,11 +829,11 @@ pub fn (mut w Widget) align() {
 pub struct Layout {
 	core.Component
 pub mut:
-	kind    string    = 'vertical' @[choices: 'vertical|horizontal|grid']
+	kind    string    = 'vertical' @['choices: vertical|horizontal|grid']
 	spacing core.Vec2 = core.Vec2{8, 8}
 	padding f32
 	// cross-axis alignment for rows/columns
-	child_align string = 'start' @[choices: 'start|center|end']
+	child_align string = 'start' @['choices: start|center|end']
 	columns     int // grid: 0 = as many as fit the width
 	resize      bool = true // grow/shrink this node's UITransform to fit the children (along the layout direction)
 }

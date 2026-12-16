@@ -37,15 +37,15 @@ pub mut:
 	arena         f32 = 24  // stays within this distance of the center
 	// the run clip covers about this many meters per second at speed 1 (its root motion, removed by in_place)
 	clip_speed f32 = 3.6
-	velocity   core.Vec3 @[hide]
-	dash_left  f32       @[hide]
-	cooldown   f32       @[hide]
-	idle_time  f32 = -1       @[hide]
-	dust_acc   f32       @[hide]
-	knock      core.Vec3 @[hide]
+	velocity   core.Vec3 @['hide']
+	dash_left  f32       @['hide']
+	cooldown   f32       @['hide']
+	idle_time  f32 = -1       @['hide']
+	dust_acc   f32       @['hide']
+	knock      core.Vec3 @['hide']
 	// After this many seconds without input the hero runs to the nearest orb by itself (0 = never).
 	autopilot  f32 = 5
-	idle_input f32 @[hide]
+	idle_input f32 @['hide']
 }
 
 // nearest_orb: direction to the closest orb on the ground plane.
@@ -223,9 +223,9 @@ pub mut:
 	yaw       f32 // degrees: 0 = looking toward +z
 	smoothing f32 = 6
 	orbit     f32 = 120 // degrees per second with Q/E
-	look      core.Vec3 @[hide]
-	last      core.Vec2 @[hide]
-	ready     bool      @[hide]
+	look      core.Vec3 @['hide']
+	last      core.Vec2 @['hide']
+	ready     bool      @['hide']
 }
 
 fn camera_yaw(s &core.Scene) f32 {
@@ -275,7 +275,7 @@ pub mut:
 	radius f32 = 10
 	speed  f32 = 6 // meters per second; negative = clockwise
 	phase  f32 // starting angle, radians
-	angle  f32 @[hide]
+	angle  f32 @['hide']
 }
 
 pub fn (mut p PathRunner) start() {
@@ -299,10 +299,10 @@ pub mut:
 	height    f32 = 0.9
 	speed     f32 = 2.6
 	sight     f32 = 9
-	home      core.Vec3 @[hide]
-	t         f32       @[hide]
-	dir       core.Vec3 @[hide]
-	airborne  bool      @[hide]
+	home      core.Vec3 @['hide']
+	t         f32       @['hide']
+	dir       core.Vec3 @['hide']
+	airborne  bool      @['hide']
 }
 
 pub fn (mut s SlimeHop) start() {
@@ -373,8 +373,8 @@ pub mut:
 	radius f32 = 3
 	speed  f32 = 0.6 // radians per second
 	bob    f32 = 0.3
-	center core.Vec3 @[hide]
-	a      f32       @[hide]
+	center core.Vec3 @['hide']
+	a      f32       @['hide']
 }
 
 pub fn (mut d DroneHover) start() {
@@ -400,12 +400,12 @@ pub mut:
 	distance f32 = 8
 	speed    f32 = 1.3
 	swing    f32 = 28 // degrees
-	paused   bool      @[hide] // stands still (GolemSlam is attacking)
-	start_p  core.Vec3 @[hide]
-	t        f32       @[hide]
-	dir      f32 = 1       @[hide]
-	moved    f32       @[hide]
-	steps    f32       @[hide]
+	paused   bool      @['hide'] // stands still (GolemSlam is attacking)
+	start_p  core.Vec3 @['hide']
+	t        f32       @['hide']
+	dir      f32 = 1       @['hide']
+	moved    f32       @['hide']
+	steps    f32       @['hide']
 }
 
 pub fn (mut g GolemWalk) start() {
@@ -462,7 +462,7 @@ pub struct OrbPickup {
 pub mut:
 	radius f32 = 1
 	value  int = 1
-	armed  f32 = 0.5 @[hide]   // seconds before it can be picked (spawners place it during the first frame)
+	armed  f32 = 0.5 @['hide']   // seconds before it can be picked (spawners place it during the first frame)
 }
 
 pub fn (mut o OrbPickup) update(dt f32) {
@@ -550,8 +550,8 @@ pub struct Bob3D {
 pub mut:
 	amplitude f32 = 0.2
 	speed     f32 = 2
-	base      f32 @[hide]
-	phase     f32 @[hide]
+	base      f32 @['hide']
+	phase     f32 @['hide']
 }
 
 pub fn (mut b Bob3D) start() {
@@ -584,8 +584,8 @@ pub mut:
 	min   f32 = 0.5
 	max   f32 = 1
 	speed f32 = 2
-	base  map[voidptr]core.Color @[hide]
-	light f32 = -1                    @[hide]
+	base  map[voidptr]core.Color @['hide']
+	light f32 = -1                    @['hide']
 }
 
 pub fn (mut p Pulse3D) update(dt f32) {
@@ -615,8 +615,8 @@ pub fn (mut p Pulse3D) update(dt f32) {
 pub struct StatsLabel {
 	core.Component
 pub mut:
-	fps   f32 @[hide]
-	timer f32 @[hide]
+	fps   f32 @['hide']
+	timer f32 @['hide']
 }
 
 pub fn (mut s StatsLabel) update(dt f32) {

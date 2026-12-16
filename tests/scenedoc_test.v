@@ -263,7 +263,8 @@ fn test_poll_propagates_prefab_change() {
 }')!
 	_, rebuilt := d.poll()
 	assert rebuilt
-	assert hp(d.find('E1')?).max == 99
+	e1b := d.find('E1')? // not inside hp(): V 0.5.3 passes a wrong pointer for `f(x()?)`
+	assert hp(e1b).max == 99
 	e2b := d.find('E2')?
 	assert hp(e2b).max == 99
 	assert hp(e2b).tag == 'boss' // the unsaved override is still there

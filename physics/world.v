@@ -19,11 +19,11 @@ pub mut:
 	fixed_step       f32       = f32(1.0 / 60.0) // seconds per step
 	sub_steps        int       = 4
 	max_steps        int       = 5 // per frame; the rest of a long frame is dropped
-	id               C.b2WorldId      @[hide]
-	created          bool             @[hide]
-	accumulator      f32              @[hide]
-	bodies           []&RigidBody     @[hide]
-	colliders        []&ColliderState @[hide]
+	id               C.b2WorldId      @['hide']
+	created          bool             @['hide']
+	accumulator      f32              @['hide']
+	bodies           []&RigidBody     @['hide']
+	colliders        []&ColliderState @['hide']
 }
 
 pub fn (mut w PhysicsWorld) on_load() {

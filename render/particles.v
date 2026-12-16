@@ -49,7 +49,7 @@ pub mut:
 	gravity       core.Vec2 // world units / s²
 	damping       f32       // fraction of the velocity lost per second (0..1+)
 	// Where particles are born, around the node: 'point' | 'circle' (radius = shape_size.x) | 'box' (w, h).
-	shape       string = 'point' @[choices: 'point|circle|box']
+	shape       string = 'point' @['choices: point|circle|box']
 	shape_size  core.Vec2
 	start_size  f32 = 16
 	end_size    f32 = 16
@@ -62,8 +62,8 @@ pub mut:
 	mid_time      f32        = 0.5
 	// How size and color progress over the life: linear, or an easing from core.Ease (quad_out: fast then slow,
 	// back_out: overshoots, bounce_out ...).
-	size_ease  string = 'linear' @[choices: 'linear|quad_in|quad_out|quad_in_out|cubic_in|cubic_out|sine_in_out|expo_out|back_out|elastic_out|bounce_out']
-	color_ease string = 'linear' @[choices: 'linear|quad_in|quad_out|quad_in_out|cubic_in|cubic_out|sine_in_out|expo_out|back_out|elastic_out|bounce_out']
+	size_ease  string = 'linear' @['choices: linear|quad_in|quad_out|quad_in_out|cubic_in|cubic_out|sine_in_out|expo_out|back_out|elastic_out|bounce_out']
+	color_ease string = 'linear' @['choices: linear|quad_in|quad_out|quad_in_out|cubic_in|cubic_out|sine_in_out|expo_out|back_out|elastic_out|bounce_out']
 	// Turn each particle to face where it is going (sparks, rain, arrows).
 	align_to_velocity bool
 	// A sprite sheet texture plays its frames over each particle's life, `sheet_cycles` times (explosions, flames).
@@ -84,14 +84,14 @@ pub mut:
 	world_space  bool = true
 	additive     bool // additive blending: overlapping particles brighten (fire, sparks, magic)
 	auto_destroy bool // destroy the node once it stopped emitting and every particle died
-	particles    []Particle      @[hide]
-	elapsed      f32             @[hide] // seconds since playing started
-	burst_done   bool            @[hide]
-	carry        f32             @[hide] // fractional particles owed by `rate`
-	tex          &assets.Texture = unsafe { nil } @[hide]
-	loaded       string          @[hide]
+	particles    []Particle      @['hide']
+	elapsed      f32             @['hide'] // seconds since playing started
+	burst_done   bool            @['hide']
+	carry        f32             @['hide'] // fractional particles owed by `rate`
+	tex          &assets.Texture = unsafe { nil } @['hide']
+	loaded       string          @['hide']
 	// meshes()' buffers, reused every frame so drawing particles allocates nothing once they have grown
-	buf ParticleBuffers @[hide]
+	buf ParticleBuffers @['hide']
 }
 
 struct ParticleBuffers {

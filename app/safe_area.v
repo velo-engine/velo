@@ -6,7 +6,7 @@ import sokol.sapp
 
 #include "@VMODROOT/app/safe_area.h"
 
-fn C.velo_android_safe_insets(activity voidptr, out &int) int
+fn C.velo_android_safe_insets(activity voidptr, out &i32) int
 fn C.velo_android_hide_nav_bar(activity voidptr)
 fn C.velo_ios_safe_insets(window voidptr, out &f64) int
 fn C.sapp_ios_get_window() voidptr
@@ -18,7 +18,7 @@ fn C.sapp_ios_get_window() voidptr
 // to try a layout for notched phones without a device.
 fn query_safe_insets(scale f32) ?core.Insets {
 	$if android {
-		mut px := [4]int{}
+		mut px := [4]i32{}
 		if C.velo_android_safe_insets(sapp.android_get_native_activity(), &px[0]) == 0 {
 			return none
 		}

@@ -73,37 +73,26 @@ fn build_ios(home string, p Project, o MobileOptions, sim bool) {
 
 // compile turns the game into an iOS executable at `exe`.
 fn (b IosBuild) compile(home string, exe string) {
-	c_file := os.join_path(b.dir, '${b.p.bin}.c')
-	flags_file := os.join_path(b.dir, 'cflags.txt')
-	mut vflags := ['-os', 'ios', '-d', 'use_bundled_libgc']
-	if b.sim {
-		vflags << '-simulator'
-	}
+	// V generates the C and a build script listing the C sources and flags of every imported module.
+	project_dir := os.join_path(b.dir, 'cproject')
+	os.rmdir_all(project_dir) or {}
+	// sokol_metal: gg.render picks its Metal shaders by itself on macOS only.
+	mut gen := ['-os', 'ios', '-gc', 'vgc', '-d', 'sokol_metal']
 	if b.release {
-		vflags << '-prod'
+		gen << '-prod'
 	}
-	mut gen := vflags.clone()
-	gen << ['-o', c_file, b.p.dir]
+	gen << ['-generate-c-project', project_dir, b.p.dir]
 	if v_cmd(home, gen, []) != 0 {
 		fail('V compilation failed')
 	}
-	// The C flags (#flag lines of every imported module) are only dumped when V also invokes the C compiler,
-	// which fails for iOS; only the dump is needed.
-	os.rm(flags_file) or {}
-	mut dump_args := ['-path', v_path(home)]
-	dump_args << vflags
-	dump_args << ['-dump-c-flags', flags_file, '-o', os.join_path(b.dir, 'obj', 'v_dump'),
-		b.p.dir]
-	os.execute(shell_join(vexe(), dump_args))
-	lines := os.read_lines(flags_file) or { fail('V did not dump the C flags (${flags_file})') }
-	f := parse_c_flags(lines)
+	c_file, f := read_c_project(project_dir)
 
 	patch_generated_c(c_file, b.p.orientation)
 
 	fpaths, fnames, extra_ld := b.find_ios_frameworks()
 
 	mut common := b.target.clone()
-	common << ['-std=c99', '-D_DEFAULT_SOURCE', '-DLARGE_CONFIG', '-Wno-incompatible-function-pointer-types',
+	common << ['-std=gnu11', '-D_DEFAULT_SOURCE', '-DSOKOL_NO_ENTRY', '-Wno-incompatible-function-pointer-types',
 		'-Wno-typedef-redefinition', '-Wno-int-conversion', '-w']
 	common << if b.release { ['-O2', '-DNDEBUG'] } else { ['-O0', '-g'] }
 	common << f.cflags
@@ -112,11 +101,8 @@ fn (b IosBuild) compile(home string, exe string) {
 	}
 
 	mut objs := []string{}
-	for o in f.objects {
-		src, extra := object_source(o)
-		mut args := common.clone()
-		args << extra
-		objs << b.compile_cached(src, args)
+	for src in f.sources {
+		objs << b.compile_cached(src, common)
 	}
 	step('compiling C')
 	main_o := os.join_path(b.dir, 'obj', '${b.p.bin}.o')
@@ -230,78 +216,87 @@ struct CFlags {
 mut:
 	cflags  []string
 	ldflags []string
-	objects []string // prebuilt .o files V would link; recompiled from their sources for iOS
+	sources []string // C/Objective-C files of V's modules, compiled next to the generated C
 }
 
-// parse_c_flags sorts V's `-dump-c-flags` output (one flag per line) into compile and link flags.
-fn parse_c_flags(lines []string) CFlags {
+// read_c_project finds the generated C file and the flags in a `-generate-c-project` directory. Its build.sh
+// ends with the compiler command, every argument in single quotes.
+fn read_c_project(dir string) (string, CFlags) {
+	script := os.join_path(dir, 'build.sh')
+	lines := os.read_lines(script) or { fail('V did not write ${script}') }
+	for line in lines {
+		if line.starts_with("'") {
+			return parse_c_command(dir, split_quoted(line))
+		}
+	}
+	fail('no compiler command in ${script}')
+}
+
+// split_quoted splits `'a' 'b c'` into its arguments.
+fn split_quoted(line string) []string {
+	return line.trim_space().trim_string_left("'").trim_string_right("'").split("' '").map(it.replace("'\\''",
+		"'"))
+}
+
+// parse_c_command sorts the arguments of V's compiler command; velo sets the target, the optimization and the
+// C standard itself.
+fn parse_c_command(dir string, args []string) (string, CFlags) {
+	mut c_file := ''
 	mut f := CFlags{}
-	for raw in lines {
-		line := raw.trim_space()
-		plain := line.trim('"\'')
-		if line == '' || line.starts_with('-isysroot') || line.starts_with('-arch')
-			|| line.starts_with('-m') || line.starts_with('-o ') || line.starts_with('-x ')
-			|| plain.ends_with('.tmp.c') {
-			continue
-		}
-		if plain.ends_with('.o') {
-			f.objects << plain
-		} else if line.starts_with('-D') || line.starts_with('-I') {
-			f.cflags << line[..2] + line[2..].trim_space().trim('"\'')
-		} else if line.starts_with('-framework ') {
-			f.ldflags << ['-framework', line.all_after(' ').trim_space()]
-		} else if line.starts_with('-l') || line.starts_with('-L') || line.starts_with('-Wl,')
-			|| line.starts_with('-F') {
-			f.ldflags << line[..2] + line[2..].trim_space().trim('"\'')
-		} else if line.starts_with('-std=') || line.starts_with('-fobjc') {
-			// set per file by velo
-		} else {
-			f.cflags << line
-		}
-	}
-	return f
-}
-
-// object_source finds the C source (and its own -I/-D flags) of an object file from V's cache:
-// V writes `<obj>.thirdparty.description.txt` next to cached module objects, with the compile command.
-fn object_source(obj string) (string, []string) {
-	base := obj.all_before_last('.o')
-	for desc in [base + '.thirdparty.description.txt', base + '.description.txt'] {
-		text := os.read_file(desc) or { continue }
-		cmd := text.all_after('CMD:')
-		src := cmd.all_after(" -c '").all_before("'")
-		if os.is_file(src) {
-			mut extra := []string{}
-			for part in cmd.split(' -') {
-				if part.starts_with('I') || part.starts_with('D') {
-					extra << '-' + part[..1] + part[1..].trim_space().trim('"\'')
-				}
+	mut i := 1 // skip the compiler
+	for i < args.len {
+		arg := args[i]
+		next := if i + 1 < args.len { args[i + 1] } else { '' }
+		i++
+		if arg in ['-o', '-x', '-arch', '-isysroot', '-target'] {
+			i++
+		} else if arg in ['-I', '-D'] {
+			f.cflags << arg + next
+			i++
+		} else if arg == '-framework' {
+			f.ldflags << [arg, next]
+			i++
+		} else if arg in ['-L', '-F', '-l'] {
+			f.ldflags << arg + next
+			i++
+		} else if arg.starts_with('-l') || arg.starts_with('-L') || arg.starts_with('-Wl,')
+			|| arg.starts_with('-F') {
+			f.ldflags << arg
+		} else if arg.starts_with('-std=') || arg.starts_with('-fobjc') || arg.starts_with('-O')
+			|| arg.starts_with('-flto') || arg.starts_with('-m') || arg.starts_with('--target') {
+			// set by velo
+		} else if arg.starts_with('-') {
+			f.cflags << arg
+		} else if os.file_ext(arg) in ['.c', '.m', '.S'] {
+			if os.dir(os.real_path(arg)) == os.real_path(dir) {
+				c_file = arg
+			} else if arg !in f.sources {
+				f.sources << arg
 			}
-			return src, extra
+		} else {
+			fail('cannot use "${arg}" in an iOS build: it was built for macOS and has no C source')
 		}
 	}
-	for src in [base + '.c', base + '.m'] {
-		if os.is_file(src) {
-			return src, []string{}
-		}
+	if c_file == '' {
+		fail('no generated C file in ${dir}')
 	}
-	if obj.ends_with('.module.builtin.o') {
-		// -d use_bundled_libgc: the garbage collector
-		return os.join_path(os.dir(vexe()), 'thirdparty', 'libgc', 'gc.c'), []string{}
-	}
-	fail('cannot find the C source of "${obj}" for the iOS build')
+	return c_file, f
 }
 
-// patch_generated_c works around V 0.5.2 issues with `-os ios` in the generated C:
-//   * os declares posix_spawn* with void* parameters, which conflicts with <spawn.h> pulled in by UIKit;
+// patch_generated_c works around V 0.5.3 issues with `-os ios` in the generated C:
+//   * it includes <mach/mach_vm.h>, which the iOS SDK replaces with an #error, and uses nothing from it;
+//   * it calls WrappedNSLog (thirdparty/ios/ios.m) without declaring it;
 //   * sokol.sapp only passes the Metal device and drawable to sokol_gfx on macOS (not iOS), so rendering
 //     setup asserts. Each patch is skipped when the generated code no longer needs it.
 fn patch_generated_c(c_file string, orientation string) {
 	mut src := os.read_file(c_file) or { fail(err.msg()) }
-	src = src.replace('extern int posix_spawn', '// extern int posix_spawn')
-	src = insert_before_return(src, 'sokol__sapp__glue_environment(void) {', '\treturn env;',
+	src = src.replace_once('#include <mach/mach_vm.h>', '// #include <mach/mach_vm.h>')
+	if !src.contains('void WrappedNSLog(') {
+		src = 'void WrappedNSLog(const char *message, ...);\n' + src
+	}
+	src = insert_before_return(src, 'sapp__glue_environment(void) {', '\treturn env;',
 		'\tenv.metal.device = sapp_env.metal.device;\n')
-	src = insert_before_return(src, 'sokol__sapp__glue_swapchain(void) {', '\treturn swapchain;',
+	src = insert_before_return(src, 'sapp__glue_swapchain(void) {', '\treturn swapchain;',
 		'\tswapchain.metal.current_drawable = sapp_sc.metal.current_drawable;\n' +
 		'\tswapchain.metal.depth_stencil_texture = sapp_sc.metal.depth_stencil_texture;\n' +
 		'\tswapchain.metal.msaa_color_texture = sapp_sc.metal.msaa_color_texture;\n')
@@ -377,8 +372,8 @@ const ios_scene_patch = '
 '
 
 fn insert_before_return(src string, fn_head string, ret string, code string) string {
-	start := src.index(fn_head) or { return src }
-	end := src.index_after(ret, start) or { return src }
+	start := src.index(fn_head) or { fail('cannot patch the generated C: no `${fn_head}`') }
+	end := src.index_after(ret, start) or { fail('cannot patch the generated C: no `${ret}` in `${fn_head}`') }
 	if src[start..end].contains(code.all_before('=').trim_space()) {
 		return src
 	}

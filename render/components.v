@@ -47,7 +47,7 @@ pub mut:
 	frame     int
 	flip_x    bool
 	flip_y    bool
-	draw_mode string = 'simple' @[choices: 'simple|sliced|tiled']
+	draw_mode string = 'simple' @['choices: simple|sliced|tiled']
 	// 9-slice borders in texture pixels, measured inward from the frame's edges.
 	border_left   int
 	border_top    int
@@ -61,10 +61,10 @@ pub mut:
 	shader_params core.Vec2
 	shader_color  core.Color = core.white
 	// Loaded texture and shader (runtime, not serialized).
-	tex         &assets.Texture = unsafe { nil } @[hide]
-	loaded      string          @[hide]
-	shader_data &assets.Shader = unsafe { nil }  @[hide]
-	atlas_cache AtlasCache      @[hide] // draw_sprite's last atlas lookup (see AtlasCache)
+	tex         &assets.Texture = unsafe { nil } @['hide']
+	loaded      string          @['hide']
+	shader_data &assets.Shader = unsafe { nil }  @['hide']
+	atlas_cache AtlasCache      @['hide'] // draw_sprite's last atlas lookup (see AtlasCache)
 }
 
 // on_load: fetches the texture from the AssetDatabase (increments the reference count).
@@ -149,7 +149,7 @@ pub mut:
 	looping     bool = true
 	first_frame int
 	frame_count int // 0 = every frame in the sheet
-	time        f32 @[hide]
+	time        f32 @['hide']
 }
 
 pub fn (mut a SpriteAnimator) update(dt f32) {
@@ -197,8 +197,8 @@ pub mut:
 	rich   bool
 	size   int        = 20
 	color  core.Color = core.white
-	align  string     = 'left' @[choices: 'left|center|right']
-	valign string     = 'top' @[choices: 'top|middle|bottom']
+	align  string     = 'left' @['choices: left|center|right']
+	valign string     = 'top' @['choices: top|middle|bottom']
 	font   assets.AssetRef[assets.Font] // .ttf/.otf; unset = the app's font
 	// With a UITransform: `wrap` breaks lines at its width; `shrink` lowers the size until the text fits it.
 	wrap         bool
@@ -210,13 +210,13 @@ pub mut:
 	shadow_offset core.Vec2    = core.Vec2{2, 2}
 	outline_color core.Color   = core.rgba(0, 0, 0, 0)
 	outline_width f32          = 1.5
-	font_data     &assets.Font = unsafe { nil } @[hide]
-	layout_key    string       @[hide] // what `layout` was computed for
-	layout        TextBlock    @[hide]
-	rich_key      string       @[hide] // what `rich_block` was computed for
-	rich_block    RichBlock    @[hide]
-	shown_version int = -1          @[hide]    // Locale.version `text` was translated at
-	shown_key     string       @[hide]
+	font_data     &assets.Font = unsafe { nil } @['hide']
+	layout_key    string       @['hide'] // what `layout` was computed for
+	layout        TextBlock    @['hide']
+	rich_key      string       @['hide'] // what `rich_block` was computed for
+	rich_block    RichBlock    @['hide']
+	shown_version int = -1          @['hide']    // Locale.version `text` was translated at
+	shown_key     string       @['hide']
 }
 
 pub fn (mut l Label) on_load() {

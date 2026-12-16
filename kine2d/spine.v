@@ -383,8 +383,9 @@ fn parse_spine_attachment(name string, m map[string]json2.Any, mut d SpineData) 
 		height:   num(m, 'height', 32)
 		color:    color_hex(str(m, 'color'))
 	}
-	if 'sequence' in m && 'attachment sequences' !in d.skipped {
-		d.skipped << 'attachment sequences'
+	skipped := 'attachment sequences' // in a variable: V 0.5.3 cannot parse `in m && 'two words'`
+	if 'sequence' in m && skipped !in d.skipped {
+		d.skipped << skipped
 	}
 	match kind {
 		'', 'region' {

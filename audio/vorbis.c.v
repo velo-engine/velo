@@ -12,7 +12,7 @@ struct C.stb_vorbis_info {
 	channels    int
 }
 
-fn C.stb_vorbis_open_memory(data &u8, len int, err &int, alloc voidptr) &C.stb_vorbis
+fn C.stb_vorbis_open_memory(data &u8, len int, err &i32, alloc voidptr) &C.stb_vorbis
 fn C.stb_vorbis_get_info(f &C.stb_vorbis) C.stb_vorbis_info
 fn C.stb_vorbis_stream_length_in_samples(f &C.stb_vorbis) u32
 fn C.stb_vorbis_get_samples_float_interleaved(f &C.stb_vorbis, channels int, buffer &f32, num_floats int) int
@@ -29,7 +29,7 @@ mut:
 }
 
 fn OggDecoder.open(data []u8) !OggDecoder {
-	mut err := 0
+	mut err := i32(0)
 	f := C.stb_vorbis_open_memory(data.data, data.len, &err, unsafe { nil })
 	if f == unsafe { nil } {
 		return error('cannot read the Ogg Vorbis data (stb_vorbis error ${err})')

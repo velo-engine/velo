@@ -290,7 +290,7 @@ fn (mut r Renderer3D) draw_shadow_mesh(gm GpuMesh, world core.Mat4, light_vp cor
 	vs := r.vs_uniforms(light_vp, world, skin, skinned)
 	gfx.apply_uniforms(.vs, 0, &gfx.Range{
 		ptr:  vs.data
-		size: usize(vs.len * 4)
+		size: uint(vs.len * 4)
 	})
 	gfx.draw(0, gm.count, 1)
 	r.shadow_draw_calls++
@@ -813,11 +813,11 @@ fn (mut r Renderer3D) draw_gpu_mesh(gm GpuMesh, img gfx.Image, maps Maps, world 
 	vs := r.vs_uniforms(r.vp, world, skin, skinned)
 	gfx.apply_uniforms(.vs, 0, &gfx.Range{
 		ptr:  vs.data
-		size: usize(vs.len * 4)
+		size: uint(vs.len * 4)
 	})
 	gfx.apply_uniforms(.fs, 0, &gfx.Range{
 		ptr:  r.fs.data
-		size: usize(r.fs.len * 4)
+		size: uint(r.fs.len * 4)
 	})
 	gfx.draw(0, gm.count, 1)
 	r.draw_calls++
@@ -974,7 +974,7 @@ fn (mut r Renderer3D) draw_bb_vertices(verts []BVertex, img gfx.Image, blend Ble
 	}
 	off := gfx.append_buffer(r.gpu.bb_vbuf, &gfx.Range{
 		ptr:  verts.data
-		size: usize(quads * 4 * int(sizeof(BVertex)))
+		size: uint(quads * 4 * int(sizeof(BVertex)))
 	})
 	if gfx.query_buffer_overflow(r.gpu.bb_vbuf) {
 		return

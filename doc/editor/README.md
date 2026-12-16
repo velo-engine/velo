@@ -26,7 +26,7 @@ if '--editor' in os.args {
 |---|---|
 | **Hierarchy** | Select, add, duplicate, delete and reorder nodes. Drag and drop to reparent; drop on the top or bottom edge of a row to insert before or after. Prefab instances are shown in blue. |
 | **Scene view** | Click to select (a Sprite or UITransform rectangle). Clicking a child of a prefab selects the instance root. Drag the body to move freely. Right or middle mouse, or Alt+drag, pans. Mouse wheel zooms. **F** frames all. |
-| **Inspector** | Generated from the component registry, so no editor code is needed per component. Fields overridden relative to the prefab are highlighted in yellow. String fields with fixed values (tagged `@[choices: 'a|b']`, such as `draw_mode`, `align`, `body_type`) show one button per value. A sliced or tiled Sprite shows draggable 9-slice border lines. You can add and remove components, assign assets, "Create prefab from this node", "Unpack prefab" and "Open prefab". |
+| **Inspector** | Generated from the component registry, so no editor code is needed per component. Fields overridden relative to the prefab are highlighted in yellow. String fields with fixed values (tagged `@['choices: a|b']`, such as `draw_mode`, `align`, `body_type`) show one button per value. A sliced or tiled Sprite shows draggable 9-slice border lines. You can add and remove components, assign assets, "Create prefab from this node", "Unpack prefab" and "Open prefab". |
 | **Assets** | Double-click a scene or prefab to open it. Drag prefabs or images into the scene view or the Hierarchy. An image becomes a node with a `Sprite`. |
 | **Toolbar** | New, Save (Ctrl/Cmd+S), Save as (Ctrl+Shift+S), Undo and Redo (Ctrl+Z, Ctrl+Y), Play and Stop (Ctrl+P) |
 

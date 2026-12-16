@@ -54,7 +54,7 @@ pub struct PlayOnce {
 pub mut:
 	target string
 	action string = 'attack'
-	back   string @[hide] // the animation to return to ('' while idle)
+	back   string @['hide'] // the animation to return to ('' while idle)
 }
 
 pub fn (mut p PlayOnce) update(dt f32) {
@@ -78,7 +78,7 @@ pub mut:
 	min_x f32 = 360
 	max_x f32 = 600
 	speed f32 = 60
-	dir   f32 = 1 @[hide]
+	dir   f32 = 1 @['hide']
 }
 
 pub fn (mut p Patrol) update(dt f32) {

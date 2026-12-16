@@ -27,12 +27,12 @@ pub mut:
 	ring_pad     f32        = 3
 	repeat_delay f32        = 0.4 // seconds holding a direction before it repeats
 	repeat_rate  f32        = 0.12
-	cancelled    bool       @[hide] // true for the frame cancel (Esc / B) was pressed
-	on_cancel    fn ()      = unsafe { nil }      @[hide]
-	focused      &core.Node = unsafe { nil } @[hide]
-	hold_dir     int        = -1        @[hide]
-	hold_time    f32        @[hide]
-	last_mouse   core.Vec2  @[hide]
+	cancelled    bool       @['hide'] // true for the frame cancel (Esc / B) was pressed
+	on_cancel    fn ()      = unsafe { nil }      @['hide']
+	focused      &core.Node = unsafe { nil } @['hide']
+	hold_dir     int        = -1        @['hide']
+	hold_time    f32        @['hide']
+	last_mouse   core.Vec2  @['hide']
 }
 
 struct NavCand {

@@ -19,8 +19,8 @@ pub mut:
 	solid_tiles []int
 	friction    f32 = 0.6
 	restitution f32
-	built       int = -1 @[hide]    // the revision the boxes were built for
-	count       int @[hide]
+	built       int = -1 @['hide']    // the revision the boxes were built for
+	count       int @['hide']
 }
 
 pub fn (mut t TileMapCollider) on_load() {

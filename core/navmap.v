@@ -28,11 +28,11 @@ pub mut:
 	columns   int      = 20
 	rows      int      = 12
 	cell_size Vec2     = Vec2{32, 32}
-	grid      &NavGrid = unsafe { nil } @[hide]
+	grid      &NavGrid = unsafe { nil } @['hide']
 	// Called after the grid was built (again): block what the tiles do not know, e.g. standing furniture.
-	on_build   fn (mut g NavGrid) = unsafe { nil } @[hide]
-	built      int                = -1                @[hide]
-	registered bool               @[hide]
+	on_build   fn (mut g NavGrid) = unsafe { nil } @['hide']
+	built      int                = -1                @['hide']
+	registered bool               @['hide']
 }
 
 pub fn (mut n NavMap) on_load() {
@@ -126,14 +126,14 @@ pub mut:
 	clearance int  // keep this many cells away from walls
 	rotate    bool // turn the node to face where it walks
 	// Where it is going, and the path left to walk.
-	path      []Vec2 @[hide]
-	index     int    @[hide]
-	target    Vec2   @[hide]
-	moving    bool   @[hide]
-	arrived   bool   @[hide] // true for one frame after reaching the end
-	facing    Vec2  = Vec2{1, 0}   @[hide] // the last direction it walked
-	map_rev   int   = -1    @[hide]
-	on_arrive fn () = unsafe { nil }  @[hide]
+	path      []Vec2 @['hide']
+	index     int    @['hide']
+	target    Vec2   @['hide']
+	moving    bool   @['hide']
+	arrived   bool   @['hide'] // true for one frame after reaching the end
+	facing    Vec2  = Vec2{1, 0}   @['hide'] // the last direction it walked
+	map_rev   int   = -1    @['hide']
+	on_arrive fn () = unsafe { nil }  @['hide']
 }
 
 // move_to finds a path to `goal` (world position) and starts walking. false: there is no path (the agent keeps

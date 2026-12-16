@@ -170,7 +170,7 @@ fn (mut g Gpu) init() bool {
 	g.white = make_rgba_image([u8(255), 255, 255, 255], 1, 1)
 	// billboards: a stream vertex buffer + a static quad index buffer
 	g.bb_vbuf = gfx.make_buffer(&gfx.BufferDesc{
-		size:  usize(max_billboards * 4 * int(sizeof(BVertex)))
+		size:  uint(max_billboards * 4 * int(sizeof(BVertex)))
 		usage: .stream
 		label: c'velo3d-billboards'
 	})
@@ -188,7 +188,7 @@ fn (mut g Gpu) init() bool {
 		type:  .indexbuffer
 		data:  gfx.Range{
 			ptr:  idx.data
-			size: usize(idx.len * 4)
+			size: uint(idx.len * 4)
 		}
 		label: c'velo3d-billboard-indices'
 	})
@@ -369,7 +369,7 @@ fn make_rgba_image_mips(px []u8, w int, h int, levels int) gfx.Image {
 	for i, level in chain {
 		d.data.subimage[0][i] = gfx.Range{
 			ptr:  level.data
-			size: usize(level.len)
+			size: uint(level.len)
 		}
 	}
 	return gfx.make_image(&d)
@@ -450,7 +450,7 @@ fn (mut g Gpu) mesh_for(key string, m &model3d.MeshData) GpuMesh {
 	vbuf := gfx.make_buffer(&gfx.BufferDesc{
 		data:  gfx.Range{
 			ptr:  verts.data
-			size: usize(verts.len * int(sizeof(Vertex)))
+			size: uint(verts.len * int(sizeof(Vertex)))
 		}
 		label: c'velo3d-vertices'
 	})
@@ -458,7 +458,7 @@ fn (mut g Gpu) mesh_for(key string, m &model3d.MeshData) GpuMesh {
 		type:  .indexbuffer
 		data:  gfx.Range{
 			ptr:  m.indices.data
-			size: usize(m.indices.len * 4)
+			size: uint(m.indices.len * 4)
 		}
 		label: c'velo3d-indices'
 	})

@@ -9,7 +9,7 @@ Velo is a game engine written in [V](https://vlang.io). It uses a **Node + Compo
 
 ## Quick start
 
-Requires V 0.5.2 or newer. Run these from the repository root:
+Requires V 0.5.3 or newer (`gg.render`). Run these from the repository root:
 
 ```bash
 v run examples/demo               # 2D demo: title screen, arrows/WASD, R more coins, P pause, M menu, Esc quits

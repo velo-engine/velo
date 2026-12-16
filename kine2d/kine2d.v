@@ -74,26 +74,26 @@ pub mut:
 	// Canvas size the rig was built on (bone positions scale with it). 0 = the export's canvasSize,
 	// or 800x600 for exports that have none.
 	canvas_size core.Vec2
-	time        f32               @[hide] // seconds into the current animation
-	finished    bool              @[hide] // a non-looping animation reached its end (it then stops playing)
-	skeleton    SkeletonData      @[hide]
-	regions     Atlas             @[hide]
-	pages       []&assets.Texture @[hide]
-	held        []string          @[hide] // asset IDs this component holds a reference to
-	hashes      []u64             @[hide] // skel/atlas content hashes, to reload after they change on disk
-	current     string            @[hide] // the animation `time` belongs to
-	source      string            @[hide] // data/atlas IDs loaded
-	machine     &core.AnimGraph = unsafe { nil }   @[hide]
-	ctrl_hash   u64               @[hide]
-	ctrl_failed bool              @[hide]
+	time        f32               @['hide'] // seconds into the current animation
+	finished    bool              @['hide'] // a non-looping animation reached its end (it then stops playing)
+	skeleton    SkeletonData      @['hide']
+	regions     Atlas             @['hide']
+	pages       []&assets.Texture @['hide']
+	held        []string          @['hide'] // asset IDs this component holds a reference to
+	hashes      []u64             @['hide'] // skel/atlas content hashes, to reload after they change on disk
+	current     string            @['hide'] // the animation `time` belongs to
+	source      string            @['hide'] // data/atlas IDs loaded
+	machine     &core.AnimGraph = unsafe { nil }   @['hide']
+	ctrl_hash   u64               @['hide']
+	ctrl_failed bool              @['hide']
 	// Called for each `event=` the controller's clips pass (instead of polling params().take_events()).
-	on_event fn (name string) = unsafe { nil } @[hide]
+	on_event fn (name string) = unsafe { nil } @['hide']
 	// Runtime IK (set_ik_target / set_ik_mix): constraint name -> target in the node's space / mix.
-	ik_targets map[string]IkTarget @[hide]
-	ik_mixes   map[string]f32      @[hide]
-	is_spine    bool              @[hide] // `data` is a Spine 4.2 JSON export
-	spine       SpineData         @[hide]
-	spine_atlas SpAtlas           @[hide]
+	ik_targets map[string]IkTarget @['hide']
+	ik_mixes   map[string]f32      @['hide']
+	is_spine    bool              @['hide'] // `data` is a Spine 4.2 JSON export
+	spine       SpineData         @['hide']
+	spine_atlas SpAtlas           @['hide']
 }
 
 pub fn (mut k Kine2D) on_load() {

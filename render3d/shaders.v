@@ -504,13 +504,13 @@ fn make_shader(lang Lang, vs string, fs string, attrs []string, vs_slots int, fs
 		desc.fs.entry = c'main0'
 	}
 	if vs_slots > 0 {
-		desc.vs.uniform_blocks[0].size = usize(vs_slots * 16)
+		desc.vs.uniform_blocks[0].size = uint(vs_slots * 16)
 		desc.vs.uniform_blocks[0].uniforms[0].name = c'vs_params'
 		desc.vs.uniform_blocks[0].uniforms[0].@type = .float4
 		desc.vs.uniform_blocks[0].uniforms[0].array_count = vs_slots
 	}
 	if fs_slots_n > 0 {
-		desc.fs.uniform_blocks[0].size = usize(fs_slots_n * 16)
+		desc.fs.uniform_blocks[0].size = uint(fs_slots_n * 16)
 		desc.fs.uniform_blocks[0].uniforms[0].name = c'fs_params'
 		desc.fs.uniform_blocks[0].uniforms[0].@type = .float4
 		desc.fs.uniform_blocks[0].uniforms[0].array_count = fs_slots_n

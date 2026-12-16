@@ -292,7 +292,7 @@ fn (mut g Gen) gen_class(sd ast.StructDecl, fns []&ast.FnDecl, method_idxs []int
 	g.writeln('export class ${cls}${extends} {')
 	g.indent++
 	g.writeln('static __vname = ${js_string(g.mod + '.' + name)}')
-	// serializable fields (what V's `$for field in T.fields` reflection sees: own fields, no @[hide])
+	// serializable fields (what V's `$for field in T.fields` reflection sees: own fields, no @['hide'])
 	mut specs := []string{}
 	for fld in sd.fields {
 		if has_attr(fld.attrs, 'hide') {

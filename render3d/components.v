@@ -132,9 +132,9 @@ pub mut:
 	far    f32 = 400
 	target string // node path to look at, '' = use the node's rotation
 	// Filled by the renderer every frame (for world_to_screen and picking).
-	view       core.Mat4 = core.Mat4.identity() @[hide]
-	projection core.Mat4 = core.Mat4.identity() @[hide]
-	eye        core.Vec3 @[hide]
+	view       core.Mat4 = core.Mat4.identity() @['hide']
+	projection core.Mat4 = core.Mat4.identity() @['hide']
+	eye        core.Vec3 @['hide']
 }
 
 fn (mut c Camera3D) compute(aspect f32) {
@@ -220,15 +220,15 @@ pub mut:
 pub struct MeshRenderer3D {
 	core.Component
 pub mut:
-	mesh    string = 'cube' @[choices: 'cube|sphere|cylinder|cone|capsule|plane|torus|ring|disc|grid']
+	mesh    string = 'cube' @['choices: cube|sphere|cylinder|cone|capsule|plane|torus|ring|disc|grid']
 	model   assets.AssetRef[assets.Model] // draws the model's meshes instead of `mesh`
 	texture assets.AssetRef[assets.Texture]
-	pattern string     = 'none' @[choices: 'none|checker|grid|tiles|noise|stripes']                                            // a built-in texture
+	pattern string     = 'none' @['choices: none|checker|grid|tiles|noise|stripes']                                            // a built-in texture
 	color   core.Color = core.white
 	// Light the surface gives off (not affected by the sun), and the bright edge seen at grazing angles.
 	emissive     core.Color = core.rgba(0, 0, 0, 255)
 	rim          f32
-	blend        string = 'opaque' @[choices: 'opaque|alpha|additive']
+	blend        string = 'opaque' @['choices: opaque|alpha|additive']
 	unlit        bool
 	double_sided bool
 	uv_scale     core.Vec2 = core.Vec2{1, 1}
@@ -249,10 +249,10 @@ pub mut:
 	normal_map       assets.AssetRef[assets.Texture]
 	metal_rough_map  assets.AssetRef[assets.Texture]
 	normal_strength  f32            = 1
-	model_data   &model3d.Model = unsafe { nil } @[hide]
-	model_owned  bool           @[hide] // set_model: built in code, not in the model cache
-	model_ver    int            @[hide]
-	uv_offset    core.Vec2      @[hide]
+	model_data   &model3d.Model = unsafe { nil } @['hide']
+	model_owned  bool           @['hide'] // set_model: built in code, not in the model cache
+	model_ver    int            @['hide']
+	uv_offset    core.Vec2      @['hide']
 }
 
 pub fn (mut m MeshRenderer3D) on_load() {
@@ -321,18 +321,18 @@ pub mut:
 	pbr             bool
 	normal_strength f32 = 1
 	// state
-	time       f32            @[hide]
-	data       &model3d.Model = unsafe { nil } @[hide]
-	pose       model3d.Pose   @[hide]
-	globals    []core.Mat4    @[hide]
-	skin       []core.Mat4    @[hide]
-	prev_clip  int = -1            @[hide]
-	prev_time  f32            @[hide]
-	fade_left  f32            @[hide]
-	cur_clip   int = -1            @[hide]
-	prev_pose  model3d.Pose   @[hide]
-	flash      f32            @[hide] // 0..1 white flash (hits), fades out by itself
-	flash_rate f32 = 4            @[hide]
+	time       f32            @['hide']
+	data       &model3d.Model = unsafe { nil } @['hide']
+	pose       model3d.Pose   @['hide']
+	globals    []core.Mat4    @['hide']
+	skin       []core.Mat4    @['hide']
+	prev_clip  int = -1            @['hide']
+	prev_time  f32            @['hide']
+	fade_left  f32            @['hide']
+	cur_clip   int = -1            @['hide']
+	prev_pose  model3d.Pose   @['hide']
+	flash      f32            @['hide'] // 0..1 white flash (hits), fades out by itself
+	flash_rate f32 = 4            @['hide']
 }
 
 pub fn (mut s SkinnedModel3D) on_load() {

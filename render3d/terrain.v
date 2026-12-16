@@ -57,12 +57,12 @@ pub mut:
 	cast_shadow    bool
 	receive_shadow bool = true
 	// state
-	heights    []f32          @[hide] // (resolution + 1)^2, row-major from -z to +z
-	splat      []u8           @[hide] // splat_size^2 RGBA weights of layers 0..3
-	splat_size int = 256            @[hide]
-	model      &model3d.Model = unsafe { nil } @[hide]
-	version    int            @[hide] // bumped by build / paint: the renderer re-uploads
-	built      bool           @[hide]
+	heights    []f32          @['hide'] // (resolution + 1)^2, row-major from -z to +z
+	splat      []u8           @['hide'] // splat_size^2 RGBA weights of layers 0..3
+	splat_size int = 256            @['hide']
+	model      &model3d.Model = unsafe { nil } @['hide']
+	version    int            @['hide'] // bumped by build / paint: the renderer re-uploads
+	built      bool           @['hide']
 }
 
 pub fn (mut t Terrain3D) on_load() {
@@ -563,9 +563,9 @@ pub mut:
 	rotation   f32 // degrees around y
 	brightness f32        = 1
 	tint       core.Color = core.white
-	pixels     []u8 @[hide]
-	sig        string @[hide] // the fields the procedural pixels were made from
-	version    int    @[hide]
+	pixels     []u8 @['hide']
+	sig        string @['hide'] // the fields the procedural pixels were made from
+	version    int    @['hide']
 }
 
 // procedural_pixels: the painted sky as a 512x256 equirectangular image, for the sun direction `sun` (toward the sun).

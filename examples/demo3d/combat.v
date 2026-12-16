@@ -14,17 +14,17 @@ pub struct Health {
 	core.Component
 pub mut:
 	max        int    = 3
-	team       string = 'enemy' @[choices: 'hero|enemy']
+	team       string = 'enemy' @['choices: hero|enemy']
 	respawn    f32    = 6
 	bar_height f32    = 1.5 // where the bar floats, in node units
-	hp         int                    @[hide]
-	invuln     f32                    @[hide] // seconds of immunity after a hit
-	flash      f32                    @[hide]
-	knock      core.Vec3              @[hide]
-	home       core.Vec3              @[hide]
-	base       map[voidptr]core.Color @[hide]
-	bar        &core.Node = unsafe { nil }             @[hide]
-	fill       &core.Node = unsafe { nil }             @[hide]
+	hp         int                    @['hide']
+	invuln     f32                    @['hide'] // seconds of immunity after a hit
+	flash      f32                    @['hide']
+	knock      core.Vec3              @['hide']
+	home       core.Vec3              @['hide']
+	base       map[voidptr]core.Color @['hide']
+	bar        &core.Node = unsafe { nil }             @['hide']
+	fill       &core.Node = unsafe { nil }             @['hide']
 }
 
 pub fn (mut h Health) start() {
@@ -303,7 +303,7 @@ pub mut:
 	radius   f32        = 0.7
 	life     f32        = 2.5
 	color    core.Color = core.rgba(140, 200, 255, 255)
-	done     bool @[hide]
+	done     bool @['hide']
 }
 
 pub fn (mut p Projectile) update(dt f32) {
@@ -395,11 +395,11 @@ pub mut:
 	bolt_damage    int = 2
 	bolt_speed     f32 = 16
 	bolt_cooldown  f32 = 0.7
-	slash_cd       f32       @[hide]
-	bolt_cd        f32       @[hide]
-	swing          f32 = -1       @[hide]    // 0..1 while the slash plays
-	swing_dir      f32 = 1       @[hide]
-	click_at       core.Vec2 @[hide]
+	slash_cd       f32       @['hide']
+	bolt_cd        f32       @['hide']
+	swing          f32 = -1       @['hide']    // 0..1 while the slash plays
+	swing_dir      f32 = 1       @['hide']
+	click_at       core.Vec2 @['hide']
 }
 
 pub fn (mut c HeroCombat) start() {
@@ -539,8 +539,8 @@ pub mut:
 	damage   int = 2
 	windup   f32 = 0.7
 	cooldown f32 = 2.5
-	t        f32 = -1 @[hide]    // time into the attack, -1 = idle
-	cd       f32 @[hide]
+	t        f32 = -1 @['hide']    // time into the attack, -1 = idle
+	cd       f32 @['hide']
 }
 
 pub fn (mut g GolemSlam) update(dt f32) {
@@ -598,7 +598,7 @@ pub mut:
 	interval f32 = 3.5
 	speed    f32 = 9
 	damage   int = 1
-	t        f32 @[hide]
+	t        f32 @['hide']
 }
 
 pub fn (mut d DroneGun) start() {
@@ -631,7 +631,7 @@ pub struct HealZone {
 pub mut:
 	radius f32 = 1.5
 	rate   f32 = 1 // hit points per second
-	acc    f32 @[hide]
+	acc    f32 @['hide']
 }
 
 pub fn (mut z HealZone) update(dt f32) {

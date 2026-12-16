@@ -12,10 +12,10 @@ pub struct Parallax {
 	Component
 pub mut:
 	factor     Vec2 = Vec2{0.5, 0.5}
-	origin     Vec2 @[hide] // camera center when first applied
-	base       Vec2 @[hide] // node position then
-	ready      bool @[hide]
-	registered bool @[hide]
+	origin     Vec2 @['hide'] // camera center when first applied
+	base       Vec2 @['hide'] // node position then
+	ready      bool @['hide']
+	registered bool @['hide']
 }
 
 pub fn (mut p Parallax) on_load() {

@@ -12,17 +12,17 @@ import velo.core
 pub struct RigidBody {
 	core.Component
 pub mut:
-	body_type       string = 'dynamic' @[choices: 'dynamic|kinematic|static']
+	body_type       string = 'dynamic' @['choices: dynamic|kinematic|static']
 	gravity_scale   f32    = 1
 	linear_damping  f32
 	angular_damping f32
 	fixed_rotation  bool
 	bullet          bool // continuous collision against other dynamic bodies (fast projectiles)
-	world           &PhysicsWorld = unsafe { nil } @[hide]
-	id              C.b2BodyId    @[hide]
-	created         bool          @[hide]
-	synced_pos      core.Vec2     @[hide]
-	synced_rot      f32           @[hide]
+	world           &PhysicsWorld = unsafe { nil } @['hide']
+	id              C.b2BodyId    @['hide']
+	created         bool          @['hide']
+	synced_pos      core.Vec2     @['hide']
+	synced_rot      f32           @['hide']
 }
 
 pub fn (mut r RigidBody) on_load() {

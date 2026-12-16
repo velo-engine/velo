@@ -1,7 +1,7 @@
 // velo.serialize for the WebGL runtime: the .scene parser, the component Registry and the SceneLoader (prefab
 // instances + overrides). V reads and writes component fields with comptime reflection (`$for field in T.fields`);
 // here every component class lists its serializable fields in a static `__fields` (tools/v2js writes it for game
-// components, from the V struct: same fields, same order, `@[hide]` left out, `@[choices]` kept).
+// components, from the V struct: same fields, same order, `@['hide']` left out, `@[choices]` kept).
 
 import * as V from './v.ts'
 import * as core from './core.ts'

@@ -59,7 +59,7 @@ pub mut:
 	// Screen area the tree is drawn into (the editor's scene view); ScrollView clipping stays inside it.
 	// Zero size = the whole window.
 	base_clip Rect
-	clip      Rect @[hide]
+	clip      Rect @['hide']
 }
 
 pub fn new_renderer(ctx &gg.Context, db &assets.AssetDatabase) &Renderer {
