@@ -1,6 +1,7 @@
 module render
 
 import gg
+import gg.render as ggr
 import velo.core
 import velo.assets
 import math
@@ -23,22 +24,24 @@ pub interface DebugShape {
 @[heap]
 pub struct Renderer {
 mut:
-	ctx   &gg.Context
-	db    &assets.AssetDatabase
-	gpu   map[string]GpuImage // texture ID -> GPU image
-	atlas Atlas               // small textures packed together (see atlas.v)
-	light LightGpu            // the light map of core.Lighting (see lighting.v)
+	ctx       &gg.Context
+	world_ctx &ggr.Context = unsafe { nil } // the layers (see layers.c.v); ctx.r is the current one
+	hud_ctx   &ggr.Context = unsafe { nil } // made on first use
+	db        &assets.AssetDatabase
+	gpu       map[string]GpuImage // texture ID -> GPU image
+	atlas     Atlas               // small textures packed together (see atlas.v)
+	light     LightGpu            // the light map of core.Lighting (see lighting.v)
 	// Set by draw_scene for the frame: the scene whose lights apply_lighting draws before the first Canvas node.
-	light_scene  &core.Scene = unsafe { nil }
-	light_window core.Affine2
-	light_camera core.Affine2         // world -> game screen for placing the lights (the scene's camera)
-	shaders      map[string]GpuShader // shader asset ID -> pipeline
-	draw_list    &DrawList = unsafe { nil } // draw_tree's, kept between frames so drawing does not allocate it
-	batch        SpriteBatch // the open run of plain sprites (see batch.v)
-	quad_scratch &QuadScratch = &QuadScratch{} // draw_sprite_batch's quads, reused every frame
-	cell_scratch &CellScratch = &CellScratch{} // draw_tilemap's visible cells, reused every frame
-	sgl_warned   bool
-	text_copies  TextCopies // draw_text_fx's copies of a line, reused every frame (see text_batch.c.v)
+	light_scene     &core.Scene = unsafe { nil }
+	light_window    core.Affine2
+	light_camera    core.Affine2         // world -> game screen for placing the lights (the scene's camera)
+	shaders         map[string]GpuShader // shader asset ID -> pipeline
+	draw_list       &DrawList = unsafe { nil } // draw_tree's, kept between frames so drawing does not allocate it
+	batch           SpriteBatch // the open run of plain sprites (see batch.v)
+	quad_scratch    &QuadScratch = &QuadScratch{} // draw_sprite_batch's quads, reused every frame
+	cell_scratch    &CellScratch = &CellScratch{} // draw_tilemap's visible cells, reused every frame
+	overflow_warned bool
+	text_copies     TextCopies // draw_text_fx's copies of a line, reused every frame (see text_batch.c.v)
 	// asset ID -> time.ticks() when it was unloaded: its GPU side is freed a little later (see release_unused)
 	unloaded_at        map[string]i64
 	last_release_check i64
@@ -47,7 +50,7 @@ pub mut:
 	// Draw plain sprites from the prebuilt atlas pages when the game ships them (see atlas.v). Off: every texture is
 	// its own GPU image.
 	atlas_on bool = true
-	// Put Canvas nodes on sokol_gl layer 1 (velo.app draws a 3D world between layer 0 and 1, see layers.c.v).
+	// Put Canvas nodes on the HUD layer (velo.app draws a 3D world under it, see layers.c.v).
 	hud_layer bool
 	// Draw DebugShape outlines (colliders) even when `debug` is off (the editor turns it on).
 	show_shapes bool
@@ -64,6 +67,8 @@ pub fn new_renderer(ctx &gg.Context, db &assets.AssetDatabase) &Renderer {
 		ctx: ctx
 		db:  db
 	}
+	r.world_ctx = r.new_layer_context(world_max_vertices, world_max_commands)
+	r.use_world_layer()
 	r.atlas_load()
 	return r
 }
@@ -82,8 +87,7 @@ pub fn (mut r Renderer) draw_scene(scene &core.Scene, window core.Affine2) {
 	if r.debug && !ins.is_zero() {
 		o := scene.view_origin
 		sz := scene.view_size
-		r.draw_quad_empty(window, Rect{o.x + ins.left, o.y + ins.top, sz.x - ins.left - ins.right,
-			sz.y - ins.top - ins.bottom}, gg.Color{255, 80, 80, 200})
+		r.draw_quad_empty(window, Rect{o.x + ins.left, o.y + ins.top, sz.x - ins.left - ins.right, sz.y - ins.top - ins.bottom}, gg.Color{255, 80, 80, 200})
 	}
 }
 
@@ -102,7 +106,7 @@ pub fn (mut r Renderer) draw_tree(root &core.Node, view core.Affine2, camera cor
 	collect_draw_items(mut list, root, view, camera, base)
 	mut on_hud := false
 	if r.hud_layer {
-		use_world_layer()
+		r.use_world_layer()
 	}
 	for it in list.items {
 		if !lit && it.canvas {
@@ -114,7 +118,7 @@ pub fn (mut r Renderer) draw_tree(root &core.Node, view core.Affine2, camera cor
 			// a 3D world draws between here and the HUD
 			r.flush_sprites()
 			on_hud = true
-			use_hud_layer()
+			r.use_hud_layer()
 			r.set_scissor(r.clip)
 		}
 		if it.clip != r.clip {
@@ -131,7 +135,7 @@ pub fn (mut r Renderer) draw_tree(root &core.Node, view core.Affine2, camera cor
 	r.clip = base
 	r.set_scissor(base)
 	r.draw_list = list
-	r.check_sgl_overflow()
+	r.check_overflow()
 }
 
 // draw_tree_lit: draw_tree with the scene's 2D lights (core.Lighting + Light2D) applied, the lights placed through
@@ -882,8 +886,7 @@ pub fn outline_plan(w_dev f32, font_dev f32) OutlinePlan {
 const max_outline_rings = 3
 const max_outline_samples = 16
 
-const shadow_dirs = [core.vec2(-1, 0), core.vec2(1, 0), core.vec2(0, -1),
-	core.vec2(0, 1)]
+const shadow_dirs = [core.vec2(-1, 0), core.vec2(1, 0), core.vec2(0, -1), core.vec2(0, 1)]
 
 // image_for uploads the texture to the GPU on first use, and re-uploads it when the file changes (hot reload).
 fn (mut r Renderer) image_for(t &assets.Texture) ?gg.Image {

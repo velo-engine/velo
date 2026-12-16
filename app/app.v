@@ -314,6 +314,7 @@ fn on_frame(mut a App) {
 	a.profiler.end('audio')
 
 	a.profiler.begin('draw')
+	a.renderer.use_world_layer()
 	a.ctx.begin()
 	a.renderer.base_clip =
 		render.Rect{a.fit.area_pos.x, a.fit.area_pos.y, a.fit.area_size.x, a.fit.area_size.y}
@@ -323,7 +324,7 @@ fn on_frame(mut a App) {
 	a.renderer.draw_scene(a.scene, a.fit.to_window())
 	a.profiler.end('render')
 	if has_world {
-		render.use_hud_layer() // fades and overlays go over the 3D world too
+		a.renderer.use_hud_layer() // fades and overlays go over the 3D world too
 	}
 	a.draw_fade()
 	a.draw_bars()
@@ -351,21 +352,22 @@ fn on_frame(mut a App) {
 	// render/image_decode_impl.c) that was 300+ ms on a low-end phone, a hitch every second and the sound cut.
 }
 
-// end_with_world: gg's end of frame, with the 3D world drawn between the 2D world (sgl layer 0) and the HUD
-// (layer 1).
+// end_with_world: gg's end of frame, with the 3D world drawn between the 2D world and the HUD
+// (see render/layers.c.v).
 fn (mut a App) end_with_world() {
 	if a.world_prepass != unsafe { nil } {
 		a.profiler.begin('prepass3d')
 		a.world_prepass(a.world_data, a.scene, sapp.width(), sapp.height())
 		a.profiler.end('prepass3d')
 	}
+	a.renderer.flush_text()
 	pass := gg.create_default_pass(a.ctx.clear_pass)
 	gfx.begin_pass(&pass)
-	render.draw_layer(0)
+	a.renderer.draw_world_layer()
 	a.profiler.begin('render3d')
 	a.world_draw(a.world_data, a.scene, sapp.width(), sapp.height())
 	a.profiler.end('render3d')
-	render.draw_layer(1)
+	a.renderer.draw_hud_layer()
 	gfx.end_pass()
 	gfx.commit()
 }

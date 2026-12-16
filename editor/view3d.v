@@ -473,7 +473,7 @@ fn (mut e Editor) draw_scene_view3(r Rect) {
 		e.renderer.hud_layer = true
 		e.renderer.draw_scene(e.play, view)
 		e.renderer.hud_layer = false
-		use_overlay_layer()
+		e.use_overlay_layer()
 		e.ui.reset_clip()
 		e.queue_3d(e.play, game, k, unsafe { nil }, false)
 		if cam := first_camera3(e.play.root) {
@@ -489,7 +489,7 @@ fn (mut e Editor) draw_scene_view3(r Rect) {
 		e.ui.text(r.x + 10, r.y + 8, 'PLAYING', c_ok)
 		return
 	}
-	use_overlay_layer()
+	e.use_overlay_layer()
 	e.update_cam3(r)
 	e.queue_3d(e.doc.scene, r, k, e.cam3d, e.show_grid)
 	e.ui.set_clip(r)
