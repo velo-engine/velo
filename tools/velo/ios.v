@@ -338,8 +338,43 @@ fn patch_generated_c(c_file string, orientation string) {
 	if !src.contains('UIViewController (VeloStatusBar)') {
 		src += status_bar_patch
 	}
+	if !src.contains('@interface ${ios_scene_delegate}') {
+		src += ios_scene_patch
+	}
 	os.write_file(c_file, src) or { fail(err.msg()) }
 }
+
+// ios_scene_delegate is the class UIKit creates for the app's window scene (named in Info.plist).
+const ios_scene_delegate = 'VeloSceneDelegate'
+
+// ios_scene_patch adopts the UIScene life cycle: apps built with the iOS 27 SDK are killed at launch without it.
+// sokol_app still creates its window in the app delegate, before any scene exists, so the scene delegate attaches
+// that window to the scene. With scenes UIKit no longer calls the app delegate's applicationWillResignActive /
+// applicationDidBecomeActive, which sokol turns into its SUSPENDED / RESUMED events: forward them.
+const ios_scene_patch = '
+#if defined(__APPLE__)
+#import <UIKit/UIKit.h>
+@interface ${ios_scene_delegate} : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+@end
+@implementation ${ios_scene_delegate}
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    if (![scene isKindOfClass:[UIWindowScene class]] || _sapp.ios.window == nil) { return; }
+    self.window = _sapp.ios.window;
+    self.window.windowScene = (UIWindowScene *)scene;
+    [self.window makeKeyAndVisible];
+}
+- (void)sceneWillResignActive:(UIScene *)scene {
+    UIApplication *app = [UIApplication sharedApplication];
+    [app.delegate applicationWillResignActive:app];
+}
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    UIApplication *app = [UIApplication sharedApplication];
+    [app.delegate applicationDidBecomeActive:app];
+}
+@end
+#endif
+'
 
 fn insert_before_return(src string, fn_head string, ret string, code string) string {
 	start := src.index(fn_head) or { return src }
@@ -478,6 +513,14 @@ fn (b IosBuild) info_plist() string {
 	s << '\t<key>ITSAppUsesNonExemptEncryption</key>\n\t<false/>'
 	// Without a launch screen iOS runs the app in a letterboxed compatibility mode.
 	s << '\t<key>UILaunchScreen</key>\n\t<dict/>'
+	// The scene life cycle is mandatory with the iOS 27 SDK (see ios_scene_patch).
+	s << '\t<key>UIApplicationSceneManifest</key>\n\t<dict>'
+	s << '\t\t<key>UIApplicationSupportsMultipleScenes</key>\n\t\t<false/>'
+	s << '\t\t<key>UISceneConfigurations</key>\n\t\t<dict>'
+	s << '\t\t\t<key>UIWindowSceneSessionRoleApplication</key>\n\t\t\t<array>\n\t\t\t\t<dict>'
+	s << '\t\t\t\t\t<key>UISceneConfigurationName</key>\n\t\t\t\t\t<string>Default Configuration</string>'
+	s << '\t\t\t\t\t<key>UISceneDelegateClassName</key>\n\t\t\t\t\t<string>${ios_scene_delegate}</string>'
+	s << '\t\t\t\t</dict>\n\t\t\t</array>\n\t\t</dict>\n\t</dict>'
 	s << '\t<key>UIRequiresFullScreen</key>\n\t<true/>'
 	s << '\t<key>UIStatusBarHidden</key>\n\t<true/>'
 	s << '\t<key>UIViewControllerBasedStatusBarAppearance</key>\n\t<false/>'
