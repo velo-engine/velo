@@ -38,8 +38,25 @@ fn ensure_webgl_deps(home string) string {
 	return esbuild
 }
 
+// find_v2js_v returns a V compiler that still ships `v.ast` (removed from V on 2026-09-13), which tools/v2js
+// is written against: $V2JS_V, the `v` on PATH, or the newest Homebrew `vlang`.
+fn find_v2js_v() string {
+	mut candidates := [os.getenv('V2JS_V'), os.real_path(vexe())]
+	for cellar in ['/opt/homebrew/Cellar/vlang', '/usr/local/Cellar/vlang'] {
+		mut versions := os.ls(cellar) or { []string{} }
+		versions.sort(b < a)
+		candidates << versions.map(os.join_path(cellar, it, 'libexec', 'v'))
+	}
+	for c in candidates {
+		if c != '' && os.is_file(os.join_path(os.dir(c), 'vlib', 'v', 'ast', 'ast.v')) {
+			return c
+		}
+	}
+	fail('WebGL builds need a V compiler with `vlib/v/ast` (V 0.5.2: `brew install vlang`, or set V2JS_V)')
+}
+
 // ensure_v2js builds tools/v2js (the V -> JavaScript translator) when it is missing or older than its sources.
-fn ensure_v2js(home string) string {
+fn ensure_v2js(home string, v2js_v string) string {
 	src := os.join_path(home, 'tools', 'v2js')
 	bin_dir := os.join_path(home, 'build', 'tools')
 	bin_name := $if windows { 'v2js.exe' } $else { 'v2js' }
@@ -57,19 +74,22 @@ fn ensure_v2js(home string) string {
 	if stale {
 		os.mkdir_all(bin_dir) or { fail(err.msg()) }
 		step('building the V -> JavaScript translator (tools/v2js)')
-		must(vexe(), ['-o', bin, src])
+		must(v2js_v, ['-o', bin, src])
 	}
 	return bin
 }
 
 fn build_webgl(home string, p Project, o MobileOptions) {
 	find_node_tool('node')
+	v2js_v := find_v2js_v()
+	os.setenv('V2JS_V', v2js_v, true)
+	os.setenv('VEXE', v2js_v, true) // else it would inherit ours, and that compiler's vlib
 	b := WebglBuild{
 		home:    home
 		p:       p
 		o:       o
 		esbuild: ensure_webgl_deps(home)
-		v2js:    ensure_v2js(home)
+		v2js:    ensure_v2js(home, v2js_v)
 		out_dir: if o.output != '' { o.output } else { p.build_dir('webgl') }
 	}
 	if b.build() != '' {
