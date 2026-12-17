@@ -109,8 +109,9 @@ const model_from_rows = '	mat4 model = mat4(vec4(INST.i_row0.x, INST.i_row1.x, I
 		vec4(INST.i_row0.z, INST.i_row1.z, INST.i_row2.z, 0.0), vec4(INST.i_row0.w, INST.i_row1.w, INST.i_row2.w, 1.0));
 '
 
-fn mesh_vs(lang Lang, kind MeshKind) string {
-	slots := kind.slots()
+// mesh_vs: `outline` moves the surface outward on the screen (see outline.v), by what the last uniform slot says.
+fn mesh_vs(lang Lang, kind MeshKind, outline bool) string {
+	slots := kind.slots() + if outline { 1 } else { 0 }
 	skinned := kind == .skinned
 	inst := kind == .instanced
 	if lang == .msl {
@@ -180,6 +181,7 @@ ${set_tint}
 	o.normal = wn / max(length(wn), 1e-20);
 	o.uv = in.uv;
 	o.pos = vp * w;
+${if outline { msl_glue(outline_move).replace('OPOS', 'o.pos').replace('ONRM', 'o.normal').replace('OSLOT', 'u.p[${slots - 1}]') } else { '' }}
 	return o;
 }
 '
@@ -242,6 +244,7 @@ ${set_tint}
 	v_normal = wn / max(length(wn), 1e-20);
 	v_uv = uv;
 	gl_Position = vp * w;
+${if outline { outline_move.replace('OPOS', 'gl_Position').replace('ONRM', 'v_normal').replace('OSLOT', 'vs_params[${slots - 1}]') } else { '' }}
 }
 '
 }

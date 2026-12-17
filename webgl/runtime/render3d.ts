@@ -350,6 +350,8 @@ export class MeshRenderer3D extends core.Component {
 		{ name: 'normal_map', type: 'asset:texture' },
 		{ name: 'metal_rough_map', type: 'asset:texture' },
 		{ name: 'normal_strength', type: 'f32' },
+		{ name: 'outline_width', type: 'f32' },
+		{ name: 'outline_color', type: 'Color' },
 	]
 	mesh = 'cube'
 	model = new assets.AssetRef('', assets.Model) // draws the model's meshes instead of `mesh`
@@ -380,6 +382,9 @@ export class MeshRenderer3D extends core.Component {
 	normal_map = new assets.AssetRef('', assets.Texture)
 	metal_rough_map = new assets.AssetRef('', assets.Texture)
 	normal_strength = 1
+	// a line around the shape, so many pixels wide on a screen 1080 pixels high (scaled with the height), 0 = none
+	outline_width = 0
+	outline_color = rgba(0, 0, 0, 255)
 	model_data: model3d.Model | null = null
 	model_owned = false // set_model: built in code, not in the model cache
 	model_ver = 0
@@ -436,6 +441,8 @@ export class SkinnedModel3D extends core.Component {
 		{ name: 'receive_shadow', type: 'bool' },
 		{ name: 'pbr', type: 'bool' },
 		{ name: 'normal_strength', type: 'f32' },
+		{ name: 'outline_width', type: 'f32' },
+		{ name: 'outline_color', type: 'Color' },
 	]
 	model = new assets.AssetRef('', assets.Model)
 	clip = '' // '' = the model's first clip
@@ -457,6 +464,9 @@ export class SkinnedModel3D extends core.Component {
 	// without it
 	pbr = false
 	normal_strength = 1
+	// a line around the shape, so many pixels wide on a screen 1080 pixels high (scaled with the height), 0 = none
+	outline_width = 0
+	outline_color = rgba(0, 0, 0, 255)
 	// state
 	time = 0
 	data: model3d.Model | null = null
@@ -1060,10 +1070,11 @@ type MeshKind = 'plain' | 'skinned' | 'instanced'
 const mesh_attrs = ['position', 'normal', 'uv', 'joints', 'weights']
 const inst_attrs = ['position', 'normal', 'uv', 'i_row0', 'i_row1', 'i_row2', 'i_tint']
 
-function mesh_vs(kind: MeshKind): string {
+// mesh_vs: `outline` moves the surface outward on the screen (see outline_fs), by what the last uniform slot says.
+function mesh_vs(kind: MeshKind, outline = false): string {
 	const skinned = kind === 'skinned'
 	const inst = kind === 'instanced'
-	const slots = inst ? vs_inst_slots : skinned ? vs_skinned_slots : vs_static_slots
+	const slots = (inst ? vs_inst_slots : skinned ? vs_skinned_slots : vs_static_slots) + (outline ? 1 : 0)
 	const extra_in = inst
 		? `layout(location = 3) in vec4 i_row0;
 layout(location = 4) in vec4 i_row1;
@@ -1117,6 +1128,7 @@ ${model}
 	v_normal = wn / max(length(wn), 1e-20);
 	v_uv = uv;
 	gl_Position = vp * w;
+${outline ? outline_move(slots - 1) : ''}
 }
 `
 	)
@@ -1440,12 +1452,53 @@ void main() {
 }
 `
 
-// The last shader of PostProcess3D (render3d/post.v): grades the scene's picture.
+// Outlines (render3d/outline.v): the mesh is drawn a second time, made a little larger on the screen, in one color and
+// only its far side. What sticks out around the mesh is the line.
+const outline_color = 0 // rgb, w = the color space
+const outline_fog = 1 // rgb, w = density
+const outline_eye = 2 // xyz
+const outline_slots = 3
+
+// outline_move: along the normal as the screen shows it, by as many pixels everywhere (the uniform `slot` holds the
+// line's width in clip space at w = 1), then back by about the line's width, so thin and open parts (hair, cloth) do
+// not show it through their surface.
+const outline_move = (slot: number) => `
+	vec4 nc = vp * vec4(v_normal, 0.0);
+	vec2 dir = (nc.xy * gl_Position.w - gl_Position.xy * nc.w) / vs_params[${slot}].xy;
+	gl_Position.xy += dir / max(length(dir), 1e-20) * vs_params[${slot}].xy * gl_Position.w;
+	gl_Position.z = gl_Position.w - (gl_Position.w - gl_Position.z) / (1.0 + vs_params[${slot}].y);
+`
+
+const outline_fs =
+	glsl_header +
+	`uniform vec4 fs_params[${outline_slots}];
+in vec3 v_world;
+layout(location = 0) out vec4 frag_color;
+${color_funcs}
+void main() {
+	vec3 W = v_world;
+	vec3 col = fs_params[${outline_color}].rgb;
+	float fog = 1.0 - exp(-fs_params[${outline_fog}].w * length(fs_params[${outline_eye}].xyz - W));
+	col = mix(col, fs_params[${outline_fog}].rgb, clamp(fog, 0.0, 1.0));
+	if (fs_params[${outline_color}].w > 0.5 && fs_params[${outline_color}].w < 1.5) {
+		col = to_display(col);
+	}
+	frag_color = vec4(col, 1.0);
+}
+`
+
+// The last shader of PostProcess3D (render3d/post.v): shock waves, the glow and the grading of the scene's picture.
 const post_grade = 0 // x exposure, y contrast, z saturation, w tone mapping (0 none, 1 soft, 2 aces)
 const post_tint = 1 // rgb, w = vignette strength
 const post_vignette = 2 // rgb, w = vignette radius
-const post_space = 3 // x: what C is (see ColorSpace), y: how much of the bloom to add
-const post_slots = 4
+const post_space = 3 // x: what C is (see ColorSpace), y: how much of the bloom to add, z: squares in the LUT, w: its strength
+const post_lift = 4 // rgb, w = 1 / gamma
+const post_gain = 5 // rgb, w = where the vignette is complete
+const post_center = 6 // xy the middle of the vignette, zw from there to 0..1 in the corners
+const post_waves = 7 // x how many shock waves, y width / height of the screen
+const post_wave = 8 // 2 slots each: xy center, z radius, w half the width of the ring; rgb color, w how far it pushes
+const max_waves = 4 // the most shock waves the screen shows at once. Of more, the youngest are drawn.
+const post_slots = post_wave + 2 * max_waves
 
 // Bloom (render3d/bloom.v): the bright part of the picture goes down a chain of textures, each half as large as the
 // one before, and back up, where every level is mixed with the blurred, larger glow of the level below.
@@ -1527,18 +1580,38 @@ const post_fs =
 	`uniform vec4 fs_params[${post_slots}];
 uniform sampler2D tex_smp;
 uniform sampler2D bloom_smp;
+uniform sampler2D lut_smp;
 in vec2 v_uv;
 in vec4 v_color;
 layout(location = 0) out vec4 frag_color;
 ${color_funcs}
 void main() {
 	vec2 UV = v_uv;
-	vec4 C = texture(tex_smp, UV);
+	// shock waves push the picture away from their rings. Lengths are parts of the screen height
+	vec2 at = UV;
+	vec4 ring = vec4(0.0);
+	if (fs_params[${post_waves}].x > 0.5) {
+		for (int i = 0; i < ${max_waves}; i++) {
+			vec4 wv = fs_params[${post_wave} + i * 2];
+			vec4 wc = fs_params[${post_wave} + i * 2 + 1];
+			if (wv.w > 0.0) {
+				vec2 off = (UV - wv.xy) * vec2(fs_params[${post_waves}].y, 1.0);
+				float d = max(length(off), 0.00001);
+				float x = (d - wv.z) / wv.w;
+				float bump = max(1.0 - x * x, 0.0);
+				bump *= bump * min(d / wv.w, 1.0);
+				at -= off / d * (bump * wc.w) / vec2(fs_params[${post_waves}].y, 1.0);
+				ring.rgb += wc.rgb * bump;
+			}
+		}
+		ring.a = min(max(ring.r, max(ring.g, ring.b)), 1.0);
+	}
+	vec4 C = texture(tex_smp, at);
 	float space = fs_params[${post_space}].x;
 	bool light = space > 0.5;
 	vec3 col = max(C.rgb, vec3(0.0));
 	if (fs_params[${post_space}].y > 0.0) {
-		col += texture(bloom_smp, UV).rgb * fs_params[${post_space}].y;
+		col += texture(bloom_smp, at).rgb * fs_params[${post_space}].y;
 	}
 	if (light && space < 1.5) {
 		// no half floats here: the picture and its glow came encoded
@@ -1579,10 +1652,32 @@ void main() {
 	col = clamp(mix(vec3(luma), col, fs_params[${post_grade}].z), 0.0, 1.0);
 	// a power curve around the middle gray: black stays black, so an empty pixel stays empty
 	col = min(0.5 * pow(col * 2.0, vec3(fs_params[${post_grade}].y)), vec3(1.0));
-	float corner = length(UV * 2.0 - 1.0) * 0.70710678;
-	float vig = smoothstep(fs_params[${post_vignette}].w, 1.0, corner) * fs_params[${post_tint}].w;
+	// the color grading works on the color itself too; it can turn black into something else, so it stops where
+	// nothing was drawn
+	float part = clamp(C.a, 0.0, 1.0);
+	if (part > 0.001) {
+		vec3 g = min(col / part, vec3(1.0));
+		g = g * fs_params[${post_gain}].rgb + fs_params[${post_lift}].rgb * (vec3(1.0) - g);
+		if (fs_params[${post_lift}].w != 1.0) {
+			g = pow(g, vec3(fs_params[${post_lift}].w));
+		}
+		float n = fs_params[${post_space}].z;
+		if (n > 1.5) {
+			// blue picks two neighboring squares of the strip, red and green the place in them
+			float b = g.b * (n - 1.0);
+			float b0 = min(floor(b), n - 2.0);
+			vec2 place = vec2((g.r * (n - 1.0) + 0.5) / (n * n), (g.g * (n - 1.0) + 0.5) / n);
+			vec3 l0 = texture(lut_smp, place + vec2(b0 / n, 0.0)).rgb;
+			vec3 l1 = texture(lut_smp, place + vec2((b0 + 1.0) / n, 0.0)).rgb;
+			g = mix(g, mix(l0, l1, b - b0), fs_params[${post_space}].w);
+		}
+		col = g * part;
+	}
+	col = min(col + ring.rgb, vec3(1.0));
+	float corner = length((UV - fs_params[${post_center}].xy) * fs_params[${post_center}].zw);
+	float vig = smoothstep(fs_params[${post_vignette}].w, fs_params[${post_gain}].w, corner) * fs_params[${post_tint}].w;
 	col = mix(col, fs_params[${post_vignette}].rgb, vig);
-	float alpha = mix(C.a, 1.0, vig);
+	float alpha = mix(max(C.a, ring.a), 1.0, vig);
 	frag_color = vec4(col, alpha);
 }
 `
@@ -1616,8 +1711,17 @@ export class PostProcess3D extends core.Component {
 		{ name: 'contrast', type: 'f32' },
 		{ name: 'saturation', type: 'f32' },
 		{ name: 'tint', type: 'Color' },
+		{ name: 'temperature', type: 'f32' },
+		{ name: 'lift', type: 'Color' },
+		{ name: 'gamma', type: 'f32' },
+		{ name: 'gain', type: 'Color' },
+		{ name: 'lut', type: 'asset:texture' },
+		{ name: 'lut_strength', type: 'f32' },
 		{ name: 'vignette', type: 'f32' },
 		{ name: 'vignette_radius', type: 'f32' },
+		{ name: 'vignette_softness', type: 'f32' },
+		{ name: 'vignette_roundness', type: 'f32' },
+		{ name: 'vignette_center', type: 'Vec2' },
 		{ name: 'vignette_color', type: 'Color' },
 		{ name: 'bloom', type: 'f32' },
 		{ name: 'bloom_threshold', type: 'f32' },
@@ -1628,8 +1732,19 @@ export class PostProcess3D extends core.Component {
 	contrast = 1
 	saturation = 1
 	tint = rgba(255, 255, 255, 255)
+	temperature = 0 // -1..1: colder (blue) to warmer (orange)
+	// grading of the dark, the middle and the bright parts, after the tone mapping
+	lift = rgba(0, 0, 0, 255) // light added to black, fading toward white
+	gamma = 1 // above 1 brightens the middle tones, below 1 darkens them
+	gain = rgba(255, 255, 255, 255) // multiplies, so white becomes this color
+	// a look-up table: a strip of N squares of N x N pixels (256x16, 1024x32), as image editors can grade it
+	lut = new assets.AssetRef('', assets.Texture)
+	lut_strength = 1 // 0..1: how much of it
 	vignette = 0
 	vignette_radius = 0.45
+	vignette_softness = 1 // 0 = a hard edge at vignette_radius, 1 = it fades all the way to the corners
+	vignette_roundness = 0 // 0 = as wide as the screen, 1 = a circle
+	vignette_center = vec2(0.5, 0.5) // on the screen: 0, 0 = top left, 1, 1 = bottom right
 	vignette_color = rgba(0, 0, 0, 255)
 	// bright things glow into their surroundings
 	bloom = 0 // how strong the glow is, 0 = off
@@ -1644,18 +1759,156 @@ export class PostProcess3D extends core.Component {
 		return [t * 0.8, Math.max(t * 1.2, 0.001)]
 	}
 
-	post_uniforms(space: number, bloom: boolean): Float32Array {
+	// post_uniforms: the shader's numbers, kept inside the ranges it can handle. `lut`: squares in the look-up table.
+	post_uniforms(space: number, bloom: boolean, lut: number, aspect: number, waves: ScreenWave[]): Float32Array {
 		const mode = this.tonemap === 'aces' ? 2 : this.tonemap === 'none' ? 0 : 1
 		const t = light3(this.tint, 1, space !== space_display)
+		const warm = white_balance(this.temperature)
 		const v = this.vignette_color
-		const between = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x))
-		return new Float32Array([
+		const radius = between(this.vignette_radius, 0, 0.99)
+		const scale = vignette_scale(aspect, between(this.vignette_roundness, 0, 1))
+		const u = new Float32Array(post_slots * 4)
+		u.set([
 			Math.max(0, this.exposure), Math.max(0.01, this.contrast), Math.max(0, this.saturation), mode,
-			t[0], t[1], t[2], between(this.vignette, 0, 1),
-			v.r / 255, v.g / 255, v.b / 255, between(this.vignette_radius, 0, 0.99),
-			space, bloom ? Math.max(0, this.bloom) : 0, 0, 0,
+			t[0] * warm[0], t[1] * warm[1], t[2] * warm[2], between(this.vignette, 0, 1),
+			v.r / 255, v.g / 255, v.b / 255, radius,
+			space, bloom ? Math.max(0, this.bloom) : 0, lut, between(this.lut_strength, 0, 1),
+			this.lift.r / 255, this.lift.g / 255, this.lift.b / 255, 1 / Math.max(this.gamma, 0.01),
+			this.gain.r / 255, this.gain.g / 255, this.gain.b / 255, radius + (1 - radius) * between(this.vignette_softness, 0.01, 1),
+			this.vignette_center.x, 1 - this.vignette_center.y, scale[0], scale[1],
+			waves.length, aspect, 0, 0,
 		])
+		waves.forEach((w, i) => u.set([w.x, 1 - w.y, w.radius, w.width, w.color[0], w.color[1], w.color[2], w.push], (post_wave + i * 2) * 4))
+		return u
 	}
+}
+
+function between(x: number, lo: number, hi: number): number {
+	return Math.min(hi, Math.max(lo, x))
+}
+
+// vignette_scale: from a place relative to the middle of the screen to its distance, 1 in the corners. roundness 0
+// gives an ellipse as wide as the screen, 1 a circle.
+export function vignette_scale(aspect: number, roundness: number): [number, number] {
+	const a = aspect > 0 ? aspect : 1
+	const wide = Math.SQRT2
+	const high = 2 / Math.sqrt(a * a + 1)
+	return [wide + (high * a - wide) * roundness, wide + (high - wide) * roundness]
+}
+
+// white_balance: what warmer (above 0) or colder light multiplies the colors by. Gray keeps its brightness.
+export function white_balance(temperature: number): [number, number, number] {
+	const t = between(temperature, -1, 1)
+	const [r, g, b] = [1 + t * 0.3, 1 + t * 0.03, 1 - t * 0.3]
+	const luma = r * 0.2126 + g * 0.7152 + b * 0.0722
+	return [r / luma, g / luma, b / luma]
+}
+
+// lut_squares: how many squares a look-up strip of this size has, 0 = it is not one.
+export function lut_squares(w: number, h: number): number {
+	return h >= 2 && w === h * h ? h : 0
+}
+
+// neutral_lut: the pixels (rgba8, size * size wide, size high) of a look-up table that changes nothing.
+export function neutral_lut(size: number): Uint8Array {
+	if (size < 2) return new Uint8Array(0)
+	const px = new Uint8Array(size * size * size * 4)
+	let o = 0
+	for (let y = 0; y < size; y++) {
+		for (let x = 0; x < size * size; x++) {
+			for (const v of [x % size, y, Math.trunc(x / size)]) px[o++] = Math.trunc((v * 255 * 2 + size - 1) / (2 * (size - 1)))
+			px[o++] = 255
+		}
+	}
+	return px
+}
+
+// ---------- Shock waves (render3d/shockwave.v) ----------
+
+// Wave — one running shock wave.
+export class Wave {
+	static __vname = 'render3d.Wave'
+	pos = new Vec3()
+	age = 0 // seconds
+}
+
+// Shockwave3D — a ring that grows from the node and bends the picture behind it. One component can serve every
+// explosion (see play_at). It needs no PostProcess3D.
+export class Shockwave3D extends core.Component {
+	static __vname = 'render3d.Shockwave3D'
+	static __fields: FieldSpec[] = [
+		{ name: 'radius', type: 'f32' },
+		{ name: 'thickness', type: 'f32' },
+		{ name: 'duration', type: 'f32' },
+		{ name: 'strength', type: 'f32' },
+		{ name: 'color', type: 'Color' },
+		{ name: 'autoplay', type: 'bool' },
+		{ name: 'looping', type: 'bool' },
+	]
+	radius = 6 // meters, at the end
+	thickness = 1.5 // meters, of the ring
+	duration = 0.6 // seconds
+	strength = 0.4 // 0..1: how far the picture is bent
+	color = rgba(255, 255, 255, 30) // a shine on the ring, as strong as its alpha
+	autoplay = true // one wave when the component starts
+	looping = false // the next wave follows when the last one is gone
+	waves: Wave[] = [] // the running ones, oldest first
+
+	start() {
+		if (this.autoplay) this.play()
+	}
+	// play starts a wave at the node.
+	play() {
+		this.play_at(world_matrix(this.node).translation_part())
+	}
+	// play_at starts a wave at a world position. The ones before it go on.
+	play_at(pos: Vec3) {
+		if (this.waves.length >= max_waves) this.waves.shift()
+		const w = new Wave()
+		w.pos = vec3(pos.x, pos.y, pos.z)
+		this.waves.push(w)
+	}
+	update(dt: number) {
+		if (this.waves.length === 0) return
+		for (const w of this.waves) w.age += dt
+		this.waves = this.waves.filter((w) => w.age < this.duration)
+		if (this.waves.length === 0 && this.looping) this.play()
+	}
+
+	// on_screen: null when the wave is behind the camera, over, or outside the picture.
+	on_screen(w: Wave, cam: Camera3D, aspect: number): ScreenWave | null {
+		if (this.duration <= 0 || w.age >= this.duration || this.thickness <= 0) return null
+		const depth = -cam.view.transform_point(w.pos).z
+		if (depth <= cam.near) return null
+		const [p] = cam.world_to_screen(w.pos)
+		// the height of a meter at that distance, as a part of the screen
+		const meter = (cam.projection.m[5] * 0.5) / depth
+		const left = 1 - w.age / this.duration
+		// fast at first, then slowing down, while it fades
+		const radius = this.radius * (1 - left * left) * meter
+		const width = between(this.thickness * 0.5 * meter, 0.0001, 0.25)
+		const dx = Math.max(0, Math.abs(p.x - 0.5) - 0.5) * aspect
+		const dy = Math.max(0, Math.abs(p.y - 0.5) - 0.5)
+		if (dx * dx + dy * dy > (radius + width) * (radius + width)) return null
+		const k = (this.color.a / 255 / 255) * left
+		return {
+			x: p.x, y: p.y, radius, width,
+			push: between(this.strength, 0, 1) * 0.6 * width * left,
+			color: [this.color.r * k, this.color.g * k, this.color.b * k],
+			age: w.age,
+		}
+	}
+}
+
+// ScreenWave — a wave as the post shader draws it. Lengths are parts of the screen height.
+interface ScreenWave {
+	x: number // 0..1 from the left
+	y: number // 0..1 from the top
+	radius: number
+	width: number // half the width of the ring
+	push: number
+	color: [number, number, number]
+	age: number
 }
 
 // ---------- GPU objects (render3d/gpu.v) ----------
@@ -1746,6 +1999,8 @@ class Gpu {
 	sh_prog: Program | null = null // shadow map depth, static meshes
 	shsk_prog: Program | null = null // shadow map depth, skinned meshes
 	inst: Instancing | null = null // null: the browser cannot
+	outline: { plain: Program; skinned: Program; instanced: Program | null } | null = null // see outline_fs
+	outline_failed = false
 	derivatives = false
 	shadow: ShadowMap | null = null
 	post_prog: Program | null = null // PostProcess3D, made when a scene first uses one
@@ -1849,6 +2104,7 @@ class Gpu {
 		gl.uniform1i(gl.getUniformLocation(prog, 'shadow_smp'), 3)
 		gl.uniform1i(gl.getUniformLocation(prog, 'sky_smp'), 4)
 		gl.uniform1i(gl.getUniformLocation(prog, 'small_smp'), 1)
+		gl.uniform1i(gl.getUniformLocation(prog, 'lut_smp'), 2)
 		gl.uniform1i(gl.getUniformLocation(prog, 'bloom_smp'), 1) // the post shader has no normal map
 		return { prog, vs_params: gl.getUniformLocation(prog, 'vs_params'), fs_params: gl.getUniformLocation(prog, 'fs_params') }
 	}
@@ -1913,6 +2169,43 @@ class Gpu {
 		}
 		this.shadow = { size, fb, tex, depth }
 		return this.shadow
+	}
+
+	// ensure_outline makes the outline shaders. null when the browser cannot: no outlines then.
+	ensure_outline() {
+		if (this.outline !== null || this.outline_failed) return this.outline
+		try {
+			const make = (kind: MeshKind) => this.program(mesh_vs(kind, true), outline_fs, kind === 'instanced' ? inst_attrs : mesh_attrs, 'outline')
+			this.outline = { plain: make('plain'), skinned: make('skinned'), instanced: this.inst !== null ? make('instanced') : null }
+		} catch (e) {
+			console.error(`[render3d] ${V.as_error(e).message}`)
+			this.outline_failed = true
+		}
+		return this.outline
+	}
+
+	// hull_for: the mesh that is drawn for the outline of the mesh `key`, made from it on first use.
+	hull_for(key: string, mesh: () => model3d.MeshData | null): GpuMesh | null {
+		const cached = this.meshes.get(`hull:${key}`)
+		if (cached) return cached
+		const m = mesh()
+		return m === null ? null : this.mesh_for(`hull:${key}`, m.hull())
+	}
+
+	// lut_texture: a look-up table (no mipmaps: they would mix its squares). null when it is not one.
+	lut_texture(id: string, img: (TexImageSource & { width: number; height: number }) | null | undefined): WebGLTexture | null {
+		const key = `lut:${id}`
+		const t = this.textures.get(key)
+		if (t !== undefined) return t
+		let tex: WebGLTexture | null = null
+		if (img && lut_squares(img.width, img.height) > 0) {
+			tex = this.make_texture(img, img.width, img.height, false)
+			this.gl.texParameteri(this.gl.TEXTURE_2D, this.gl.TEXTURE_MIN_FILTER, this.gl.LINEAR)
+		} else if (img) {
+			console.error(`[render3d] PostProcess3D.lut ${id}: ${img.width}x${img.height} is not a strip of N squares of N x N pixels (256x16, 1024x32)`)
+		}
+		this.textures.set(key, tex)
+		return tex
 	}
 
 	// ensure_post makes the post shader. false when the browser cannot: the world is then shown ungraded.
@@ -2487,6 +2780,12 @@ function shape_state(c: MeshRenderer3D): number {
 	return c.mesh === 'grid' ? mix(h, c.grid_cells) : h
 }
 
+// is_mirrored: the matrix turns the sides of the triangles around (a negative scale).
+function is_mirrored(world: Mat4): boolean {
+	const m = world.m
+	return vec3(m[0], m[1], m[2]).dot(vec3(m[4], m[5], m[6]).cross(vec3(m[8], m[9], m[10]))) < 0
+}
+
 // look_state: equal for items that same_look accepts (fractions are rounded, same_look has the last word).
 function look_state(it: DrawItem, c: MeshRenderer3D): number {
 	let h = shape_state(c)
@@ -2505,6 +2804,7 @@ function look_state(it: DrawItem, c: MeshRenderer3D): number {
 	h = mix(h, c.uv_offset.x * 4096)
 	h = mix(h, c.uv_offset.y * 4096)
 	h = mix(h, (c.pbr ? 1 : 0) | (c.unlit ? 2 : 0) | (c.receive_shadow ? 4 : 0) | (c.double_sided ? 8 : 0))
+	if (c.outline_width > 0) h = mix(mix(mix(h, c.outline_width * 4096), pack_color(c.outline_color)), is_mirrored(it.world) ? 1 : 0)
 	for (const l of it.lights) h = mix(h, l.index + 1)
 	return h
 }
@@ -2522,6 +2822,8 @@ function same_look(p: DrawItem, q: DrawItem): boolean {
 	const b = q.comp as MeshRenderer3D
 	if (p.lights.length !== q.lights.length) return false
 	for (let i = 0; i < p.lights.length; i++) if (p.lights[i] !== q.lights[i]) return false
+	if (a.outline_width !== b.outline_width || pack_color(a.outline_color) !== pack_color(b.outline_color)) return false
+	if (a.outline_width > 0 && is_mirrored(p.world) !== is_mirrored(q.world)) return false
 	return (
 		a.pbr === b.pbr && a.unlit === b.unlit && a.double_sided === b.double_sided && a.receive_shadow === b.receive_shadow &&
 		a.rim === b.rim && a.metallic === b.metallic && a.roughness === b.roughness && a.normal_strength === b.normal_strength &&
@@ -2563,13 +2865,16 @@ export class Renderer3D {
 	bb = new Map<string, number[]>() // billboard groups: '<image key>|<blend>' -> vertex floats (x y z u v color)
 	order: string[] = []
 	fs = new Float32Array(fs_slots * 4)
-	vs = new Float32Array(vs_skinned_slots * 4)
+	vs = new Float32Array((vs_skinned_slots + 1) * 4) // and the slot of an outline
 	bb_data = new ArrayBuffer(max_billboards * 4 * BB_FLOATS * 4)
 	bb_f32 = new Float32Array(this.bb_data)
 	bb_u32 = new Uint32Array(this.bb_data)
 	vp = Mat4.identity()
 	cam: Camera3D | null = null
 	post: PostProcess3D | null = null // the first active PostProcess3D of this frame
+	shocks: Shockwave3D[] = [] // the active ones of this frame
+	plain_post = V.make(PostProcess3D, { tonemap: 'none' }) // for shock waves without a PostProcess3D
+	aspect = 1 // width / height of the picture
 	sky: Skybox3D | null = null
 	reflect_on = false // the sky atlas holds this scene's sky
 	right = new Vec3()
@@ -2608,9 +2913,12 @@ export class Renderer3D {
 		this.items.length = 0
 		this.cam = null
 		this.post = null
+		this.shocks.length = 0
 		this.sky = null
 		const fr = new Lights()
 		this.collect(scene.root, Mat4.identity(), fr)
+		if (this.post === null && this.shocks.length > 0) this.post = this.plain_post
+		this.aspect = width / height
 		const cam = this.cam as Camera3D | null
 		if (cam === null) return
 		if (this.gpu === null) this.gpu = new Gpu(gfx.gl)
@@ -2750,6 +3058,26 @@ export class Renderer3D {
 		return true
 	}
 
+	lut_of(ref: assets.AssetRef): { tex: WebGLTexture; squares: number } | null {
+		const id = this.db.resolve(ref.id) ?? ref.id
+		const img = this.db.data.images.get(id)
+		const tex = this.gpu!.lut_texture(id, img)
+		return tex === null ? null : { tex, squares: img!.height }
+	}
+
+	// screen_waves: the shock waves the camera sees.
+	screen_waves(): ScreenWave[] {
+		const out: ScreenWave[] = []
+		for (const s of this.shocks) {
+			for (const w of s.waves) {
+				const v = s.on_screen(w, this.cam!, this.aspect)
+				if (v !== null) out.push(v)
+			}
+		}
+		if (out.length > max_waves) out.sort((a, b) => a.age - b.age).length = max_waves
+		return out
+	}
+
 	// draw_post puts the picture on the canvas, graded when there is a PostProcess3D.
 	draw_post(post: PostProcess3D | null, target: SceneTarget, glow: boolean) {
 		const gpu = this.gpu!
@@ -2759,7 +3087,10 @@ export class Renderer3D {
 		const prog = post !== null ? gpu.post_prog! : gpu.bb_prog!
 		if (post !== null) {
 			gl.useProgram(prog.prog)
-			gl.uniform4fv(prog.fs_params, post.post_uniforms(this.space, glow))
+			const lut = post.lut.is_set() && post.lut_strength > 0 ? this.lut_of(post.lut) : null
+			gl.uniform4fv(prog.fs_params, post.post_uniforms(this.space, glow, lut !== null ? lut.squares : 0, this.aspect, this.screen_waves()))
+			gl.activeTexture(gl.TEXTURE2)
+			gl.bindTexture(gl.TEXTURE_2D, lut !== null ? lut.tex : gpu.white)
 			gl.activeTexture(gl.TEXTURE1)
 			gl.bindTexture(gl.TEXTURE_2D, glow ? target.bloom[0].tex : gpu.white)
 			gl.activeTexture(gl.TEXTURE0)
@@ -2949,7 +3280,8 @@ export class Renderer3D {
 	}
 
 	// draw_copies draws a mesh once for each item of a run. The caller has set the fragment uniforms and the textures.
-	draw_copies(gm: GpuMesh, p: Program, vp: Mat4, run: Run) {
+	// `extra`: one more uniform slot after the matrix (outlines).
+	draw_copies(gm: GpuMesh, p: Program, vp: Mat4, run: Run, extra: number[] = []) {
 		const gpu = this.gpu!
 		const gl = gpu.gl
 		const inst = gpu.inst!
@@ -2961,7 +3293,7 @@ export class Renderer3D {
 			gl.vertexAttribPointer(3 + i, 4, gl.FLOAT, false, INST_FLOATS * 4, (run.start * INST_FLOATS + i * 4) * 4)
 			inst.divisor(3 + i, 1)
 		}
-		gl.uniform4fv(p.vs_params, vp.m)
+		gl.uniform4fv(p.vs_params, extra.length > 0 ? [...vp.m, ...extra] : vp.m)
 		inst.draw(gm.count, gm.index_type, run.count)
 		// the other meshes and the 2D batcher step these attributes per vertex, and do not use the last two
 		for (let i = 0; i < 4; i++) inst.divisor(3 + i, 0)
@@ -2995,6 +3327,8 @@ export class Renderer3D {
 				if (this.cam === null) this.cam = c
 			} else if (c instanceof PostProcess3D) {
 				if (this.post === null) this.post = c
+			} else if (c instanceof Shockwave3D) {
+				this.shocks.push(c)
 			} else if (c instanceof Skybox3D) {
 				if (this.sky === null) this.sky = c
 			} else if (c instanceof MeshRenderer3D) {
@@ -3235,6 +3569,7 @@ export class Renderer3D {
 		const user_tex = this.texture_image(c.texture) ?? gpu.pattern(c.pattern)
 		const user_nrm = this.texture_image(c.normal_map)
 		const user_mr = this.texture_image(c.metal_rough_map)
+		const outlined = c.outline_width > 0 && blend === 'opaque'
 		const tint = run !== null && run.count > 1 ? core.white : c.color // copies bring their own color
 		if (c.model_data !== null) {
 			const m = c.model_data
@@ -3251,6 +3586,7 @@ export class Renderer3D {
 				this.set_material(c.pbr, me.metallic, me.roughness, nrm !== null, mr !== null, c.receive_shadow, c.normal_strength)
 				this.set_tint(tint, me)
 				this.draw_gpu_mesh(gm, img, nrm, mr, world, blend, !c.double_sided, null, run)
+				if (outlined) this.draw_outline(gpu.hull_for(`${key}:${i}`, () => me), c, world, !c.unlit, !c.double_sided, null, run)
 			}
 		} else {
 			const gm = this.primitive_mesh(c)
@@ -3259,6 +3595,7 @@ export class Renderer3D {
 			this.set_material(c.pbr, c.metallic, c.roughness, user_nrm !== null, user_mr !== null, c.receive_shadow, c.normal_strength)
 			const flat = c.mesh === 'plane' || c.mesh === 'grid' || c.mesh === 'disc'
 			this.draw_gpu_mesh(gm, user_tex, user_nrm, user_mr, world, blend, !c.double_sided && !flat, null, run)
+			if (outlined && !flat) this.draw_outline(gpu.hull_for(`prim:${c.mesh}`, () => model3d.primitive(c.mesh)), c, world, !c.unlit, !c.double_sided, null, run)
 		}
 		this.fs[fs_fog * 4 + 3] = 0
 	}
@@ -3283,7 +3620,47 @@ export class Renderer3D {
 			this.set_material(s.pbr, me.metallic, me.roughness, nrm !== null, mr !== null, s.receive_shadow, s.normal_strength)
 			this.set_tint(tint, me)
 			this.draw_gpu_mesh(gm, img, nrm, mr, world, 'opaque', false, gm.skinned ? s.skin : null)
+			if (s.outline_width > 0) this.draw_outline(gpu.hull_for(`${key}:${i}`, () => me), s, world, true, false, gm.skinned ? s.skin : null, null)
 		}
+	}
+
+	// draw_outline draws the line around a mesh (see outline_fs). `fog`: the mesh is in it; `culled`: it is drawn without
+	// its back faces.
+	draw_outline(hull: GpuMesh | null, o: { outline_width: number; outline_color: Color }, world: Mat4, fog: boolean, culled: boolean, skin: Mat4[] | null, run: Run | null) {
+		const gpu = this.gpu!
+		if (hull === null || hull.count === 0) return
+		const mirrored = is_mirrored(world)
+		if (mirrored && culled) return // only the inside of the mesh is drawn: there is nothing to put a line around
+		const progs = gpu.ensure_outline()
+		if (progs === null) return
+		const gl = gpu.gl
+		const many = run !== null && run.count > 1
+		const skinned = hull.skinned && skin !== null && skin.length > 0
+		const p = many ? progs.instanced! : skinned ? progs.skinned : progs.plain
+		gl.useProgram(p.prog)
+		this.apply_blend(gl, 'opaque')
+		// only the far side of the hull shows; a mirroring matrix turns the sides around
+		gl.enable(gl.CULL_FACE)
+		gl.cullFace(mirrored ? gl.BACK : gl.FRONT)
+		const c = this.rgb(o.outline_color, 1)
+		const f = fs_fog * 4
+		const e = fs_camera * 4
+		const fs = this.fs
+		gl.uniform4fv(p.fs_params, [c[0], c[1], c[2], this.space, fs[f], fs[f + 1], fs[f + 2], fog ? fs[e + 3] : 0, fs[e], fs[e + 1], fs[e + 2], 0])
+		const high = (2 * o.outline_width) / 1080
+		if (many) {
+			this.draw_copies(hull, p, this.vp, run, [high / this.aspect, high, 0, 0])
+		} else {
+			this.bind_mesh(gl, hull)
+			const slots = this.fill_vs(this.vp, world, skin, skinned)
+			this.vs[slots * 4] = high / this.aspect
+			this.vs[slots * 4 + 1] = high
+			gl.uniform4fv(p.vs_params, this.vs.subarray(0, (slots + 1) * 4))
+			gl.drawElements(gl.TRIANGLES, hull.count, hull.index_type, 0)
+			this.draw_calls++
+		}
+		this.triangles += Math.trunc(hull.count / 3) * (many ? run.count : 1)
+		gl.cullFace(gl.BACK)
 	}
 
 	apply_blend(gl: WebGLRenderingContext, blend: Blend) {
@@ -3554,6 +3931,7 @@ export function register_builtins(r: serialize.Registry) {
 	r.register(Particles3D)
 	r.register(Trail3D)
 	r.register(PostProcess3D)
+	r.register(Shockwave3D)
 }
 
 // install adds 3D to a game: registers the components and draws the 3D world every frame.

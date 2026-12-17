@@ -253,6 +253,10 @@ pub mut:
 	normal_map       assets.AssetRef[assets.Texture]
 	metal_rough_map  assets.AssetRef[assets.Texture]
 	normal_strength  f32            = 1
+	// A line around the shape, `outline_width` pixels wide on a screen 1080 pixels high (scaled with the height).
+	// 0 = none. Only for opaque meshes; flat shapes (plane, grid, disc) have none.
+	outline_width f32
+	outline_color core.Color = core.rgba(0, 0, 0, 255)
 	model_data   &model3d.Model = unsafe { nil } @['hide']
 	model_owned  bool           @['hide'] // set_model: built in code, not in the model cache
 	model_ver    int            @['hide']
@@ -324,6 +328,10 @@ pub mut:
 	// with or without it.
 	pbr             bool
 	normal_strength f32 = 1
+	// A line around the shape, `outline_width` pixels wide on a screen 1080 pixels high (scaled with the height).
+	// 0 = none.
+	outline_width f32
+	outline_color core.Color = core.rgba(0, 0, 0, 255)
 	// state
 	time       f32            @['hide']
 	data       &model3d.Model = unsafe { nil } @['hide']

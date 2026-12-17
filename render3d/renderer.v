@@ -38,6 +38,8 @@ mut:
 	shadow_params [4]f32    // strength, depth bias, normal offset (meters), 1 / map size
 	sky           &Skybox3D = unsafe { nil } // the first active Skybox3D of this frame
 	post          &PostProcess3D = unsafe { nil } // the first active PostProcess3D of this frame
+	shocks        []&Shockwave3D // the active ones of this frame
+	plain_post    PostProcess3D = PostProcess3D{ tonemap: 'none' } // for shock waves without a PostProcess3D
 	post_on       bool // the world is already drawn into the scene target (see post.v)
 	bloom_on bool // and the glow in Gpu.bloom[0] belongs to it
 pub mut:
@@ -56,6 +58,7 @@ pub mut:
 	instanced  int
 	// Background drawn by the 3D pass: clear to the fog color instead of the app's background.
 	clear_to_fog bool = true
+	aspect       f32 = 1 // width / height of the view being drawn
 	space ColorSpace // of the view being drawn
 }
 
@@ -195,6 +198,7 @@ fn (mut r Renderer3D) gather(scene &core.Scene) {
 	r.cam = unsafe { nil }
 	r.sky = unsafe { nil }
 	r.post = unsafe { nil }
+	r.shocks.clear()
 	r.lights = Lights{
 		points: r.lights.points
 		sun:    DirectionalLight3D{
@@ -203,6 +207,9 @@ fn (mut r Renderer3D) gather(scene &core.Scene) {
 	}
 	r.lights.points.clear()
 	r.collect(scene.root, core.Mat4.identity())
+	if r.post == unsafe { nil } && r.shocks.len > 0 {
+		r.post = &r.plain_post
+	}
 }
 
 fn (mut r Renderer3D) render_shadow_map(width int, height int) {
@@ -453,6 +460,7 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 		proj = fix * proj
 	}
 	r.vp = proj * cam.view
+	r.aspect = f32(width) / f32(height)
 	r.culled = r.cull_to_view(cam.projection * cam.view)
 	for mut it in r.items {
 		it.dist = it.world.translation_part().distance(cam.eye)
@@ -637,6 +645,8 @@ fn (mut r Renderer3D) collect(n &core.Node, parent core.Mat4) {
 			if r.post == unsafe { nil } {
 				r.post = unsafe { &PostProcess3D(voidptr(c)) }
 			}
+		} else if c is Shockwave3D {
+			r.shocks << unsafe { &Shockwave3D(voidptr(c)) }
 		}
 	}
 	for ch in n.children {
@@ -850,6 +860,8 @@ fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4, 
 	r.set_fs(fs_uv, [c.uv_scale.x, c.uv_scale.y, c.uv_offset.x, c.uv_offset.y]!)
 	r.fs[fs_fog * 4 + 3] = if c.unlit { f32(1) } else { f32(0) }
 	user_tex := r.texture_image(c.texture) or { r.gpu.pattern(c.pattern) }
+	outlined := c.outline_width > 0 && blend == .opaque
+	outline := Outline{c.outline_width, c.outline_color, !c.unlit, !c.double_sided}
 	user_nrm := r.texture_image(c.normal_map)
 	user_mr := r.texture_image(c.metal_rough_map)
 	if c.model_data != unsafe { nil } {
@@ -868,6 +880,9 @@ fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4, 
 			r.set_fs(fs_tint, [tint[0] * mc[0], tint[1] * mc[1], tint[2] * mc[2], tint[3]]!)
 			r.draw_gpu_mesh(gm, img, Maps{nrm, mr}, world, blend, !c.double_sided, []core.Mat4{},
 				copies)
+			if outlined {
+				r.draw_outline(r.gpu.hull_of(gm, &me), world, outline, []core.Mat4{}, copies)
+			}
 		}
 	} else if gm := r.primitive_mesh(c) {
 		r.set_fs(fs_tint, tint)
@@ -878,6 +893,13 @@ fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4, 
 		flat := c.mesh in ['plane', 'grid', 'disc']
 		r.draw_gpu_mesh(gm, user_tex, Maps{nrm, mr}, world, blend, !c.double_sided && !flat,
 			[]core.Mat4{}, copies)
+		if outlined && !flat {
+			hull := r.gpu.hulls[gm.vbuf.id] or {
+				md := model3d.primitive(c.mesh) or { return }
+				r.gpu.hull_of(gm, &md)
+			}
+			r.draw_outline(hull, world, outline, []core.Mat4{}, copies)
+		}
 	}
 	r.fs[fs_fog * 4 + 3] = 0
 }
@@ -904,6 +926,10 @@ fn (mut r Renderer3D) draw_skinned(mut s SkinnedModel3D, world core.Mat4) {
 		} else {
 			[]core.Mat4{}
 		}, Copies{})
+		if s.outline_width > 0 {
+			r.draw_outline(r.gpu.hull_of(gm, &me), world, Outline{s.outline_width, s.outline_color, true, false},
+				if gm.skinned { s.skin } else { []core.Mat4{} }, Copies{})
+		}
 	}
 }
 
@@ -911,7 +937,7 @@ fn (mut r Renderer3D) draw_skinned(mut s SkinnedModel3D, world core.Mat4) {
 // matrices) and returns how many vec4 slots are used.
 fn (mut r Renderer3D) fill_vs(vp core.Mat4, world core.Mat4, kind MeshKind, skin []core.Mat4) int {
 	if r.vs.len == 0 {
-		r.vs = []f32{len: vs_skinned_slots * 4}
+		r.vs = []f32{len: (vs_skinned_slots + 1) * 4} // and the slot of an outline
 	}
 	mut vs := unsafe { r.vs }
 	for i in 0 .. 16 {

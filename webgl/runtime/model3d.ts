@@ -51,6 +51,60 @@ export class MeshData {
 		this.tri(a, b, c)
 		this.tri(a, c, d)
 	}
+	// hull: the mesh made ready to grow along its normals, for outlines (model3d/hull.v). Vertices at the same place get
+	// the same normal, the mean of the faces around it, so nothing tears open at hard edges; every triangle faces the
+	// way its normals point, whatever its winding was.
+	hull(): MeshData {
+		const n = this.vertex_count()
+		const at = (a: number[], i: number) => vec3(a[i * 3], a[i * 3 + 1], a[i * 3 + 2])
+		const lo = [Infinity, Infinity, Infinity]
+		const hi = [-Infinity, -Infinity, -Infinity]
+		for (let i = 0; i < n * 3; i++) {
+			lo[i % 3] = Math.min(lo[i % 3], this.positions[i])
+			hi[i % 3] = Math.max(hi[i % 3], this.positions[i])
+		}
+		const size = Math.max(hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2])
+		const step = size > 0 ? 100000 / size : 1
+		// vertices at the same place share a corner
+		const corners = new Map<string, number>()
+		const corner: number[] = []
+		for (let i = 0; i < n; i++) {
+			const key = [0, 1, 2].map((k) => Math.round((this.positions[i * 3 + k] - lo[k]) * step)).join()
+			let c = corners.get(key)
+			if (c === undefined) {
+				c = corners.size
+				corners.set(key, c)
+			}
+			corner.push(c)
+		}
+		const sum = Array.from(corners, () => vec3(0, 0, 0))
+		const has_n = this.normals.length >= n * 3
+		const indices = Array.from(this.indices)
+		for (let t = 0; t + 2 < indices.length; t += 3) {
+			const [ia, ib, ic] = [indices[t], indices[t + 1], indices[t + 2]]
+			const [a, b, c] = [at(this.positions, ia), at(this.positions, ib), at(this.positions, ic)]
+			let face = b.op_sub(a).cross(c.op_sub(a)).normalized()
+			if (has_n && face.dot(at(this.normals, ia).op_add(at(this.normals, ib)).op_add(at(this.normals, ic))) < 0) {
+				face = face.neg()
+				indices[t + 1] = ic
+				indices[t + 2] = ib
+			}
+			// weighted by the angle, so a face counts the same however it is cut into triangles
+			sum[corner[ia]] = sum[corner[ia]].op_add(face.mul(corner_angle(a, b, c)))
+			sum[corner[ib]] = sum[corner[ib]].op_add(face.mul(corner_angle(b, c, a)))
+			sum[corner[ic]] = sum[corner[ic]].op_add(face.mul(corner_angle(c, a, b)))
+		}
+		const out: MeshData = Object.assign(new MeshData(), this)
+		out.indices = indices
+		out.normals = []
+		for (let i = 0; i < n; i++) {
+			let v = sum[corner[i]]
+			if (v.length() < 0.001) v = has_n ? at(this.normals, i) : vec3(0, 1, 0) // faces back to back: a thin sheet
+			v = v.normalized()
+			out.normals.push(v.x, v.y, v.z)
+		}
+		return out
+	}
 	// append adds `o`'s triangles to this mesh, moved by `xf` (normals turned by it too).
 	append(o: MeshData, xf: Mat4) {
 		const base = Math.trunc(this.positions.length / 3)
@@ -69,6 +123,12 @@ export class MeshData {
 		}
 		for (const ix of o.indices) this.indices.push(base + ix)
 	}
+}
+
+// corner_angle: the angle of a triangle at `a`, in radians.
+function corner_angle(a: Vec3, b: Vec3, c: Vec3): number {
+	const d = b.op_sub(a).normalized().dot(c.op_sub(a).normalized())
+	return Math.acos(Math.min(1, Math.max(-1, d)))
 }
 
 // Bone — one joint of the skeleton. Bones are ordered parents first.

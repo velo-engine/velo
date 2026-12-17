@@ -87,6 +87,10 @@ fn same_look(a DrawItem, b DrawItem) bool {
 		|| x.emissive != y.emissive || x.emissive_strength != y.emissive_strength || x.uv_scale != y.uv_scale || x.uv_offset != y.uv_offset {
 		return false
 	}
+	if x.outline_width != y.outline_width || x.outline_color != y.outline_color
+		|| (x.outline_width > 0 && is_mirrored(a.world) != is_mirrored(b.world)) {
+		return false
+	}
 	if a.lit_by != b.lit_by {
 		return false
 	}
@@ -125,6 +129,10 @@ fn look_state(it DrawItem) u64 {
 	h = mix(h, u64(c.normal_map.id.hash()))
 	h = mix(h, u64(c.metal_rough_map.id.hash()))
 	h = mix(h, u64(pack_color(c.emissive)))
+	if c.outline_width > 0 {
+		h = mix_f(mix(h, u64(pack_color(c.outline_color))), c.outline_width)
+		h = mix(h, u64(is_mirrored(it.world)))
+	}
 	for v in [c.rim, c.emissive_strength, c.metallic, c.roughness, c.normal_strength, c.uv_scale.x,
 		c.uv_scale.y, c.uv_offset.x, c.uv_offset.y]! {
 		h = mix_f(h, v)

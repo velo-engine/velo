@@ -19,6 +19,7 @@ pub fn register_builtins(mut r serialize.Registry) {
 	r.register[Terrain3D]()
 	r.register[Skybox3D]()
 	r.register[PostProcess3D]()
+	r.register[Shockwave3D]()
 }
 
 // install adds 3D to a game: registers the components and draws the 3D world every frame.

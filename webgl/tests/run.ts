@@ -585,6 +585,33 @@ async function render3d_tests() {
 	const sig = sky.painted_signature(v(0, 1, 0))
 	sky.reflections = 1
 	check('render3d: the sky is painted again only for what changes it', sky.painted_signature(v(0, 1, 0)) === sig && sky.painted_signature(v(1, 0, 0)) !== sig)
+	// grading: what is off changes nothing (the same numbers as in tests/effects3d_test.v)
+	const post = new r3.PostProcess3D()
+	const pu = post.post_uniforms(0, false, 0, 16 / 9, [])
+	check('render3d: grading is off by default', pu[4] === 1 && pu[5] === 1 && pu[6] === 1 && pu[14] === 0 && pu[19] === 1 && pu[28] === 0)
+	const warm = r3.white_balance(1)
+	check('render3d: warmer light', warm[0] > 1 && warm[2] < 1 && Math.abs(warm[0] * 0.2126 + warm[1] * 0.7152 + warm[2] * 0.0722 - 1) < 1e-6)
+	const corner = ([x, y]: [number, number]) => Math.hypot(x, y) / 2
+	check('render3d: the vignette is 1 in the corners', [0, 0.5, 1].every((r) => Math.abs(corner(r3.vignette_scale(16 / 9, r)) - 1) < (r === 0.5 ? 0.1 : 1e-6)))
+	const lut = r3.neutral_lut(16)
+	check('render3d: neutral lut', lut.length === 256 * 16 * 4 && [0, 4 * 15, 4 * 16, 4 * 256].map((o) => Array.from(lut.subarray(o, o + 3)).join()).join(' ') === '0,0,0 255,0,0 0,0,17 0,17,0')
+	check('render3d: lut sizes', r3.lut_squares(1024, 32) === 32 && r3.lut_squares(512, 32) === 0 && r3.lut_squares(1, 1) === 0)
+	// shock waves
+	const shock = new r3.Shockwave3D()
+	for (let i = 0; i < 6; i++) shock.play_at(v(i, 0, 0))
+	check('render3d: at most 4 waves, the oldest goes', shock.waves.length === 4 && shock.waves[0].pos.x === 2)
+	shock.update(0.3)
+	check('render3d: waves run', shock.waves.length === 4)
+	shock.update(0.4)
+	check('render3d: and end', shock.waves.length === 0)
+	// outlines: every corner of a cube gets one normal, pointing away from its middle
+	const model3d = await import('../runtime/model3d.ts')
+	const cube = model3d.primitive('cube')!
+	const hull = cube.hull()
+	check(
+		'model3d: hull',
+		hull.positions.every((p, i) => Math.abs(hull.normals[i] - Math.sign(p) / Math.sqrt(3)) < 1e-4) && hull.indices.length === cube.indices.length && cube.normals[0] !== hull.normals[0],
+	)
 	// instancing: what may share a draw call
 	const item = (set: object, lights: unknown[] = [], kind = 'mesh') => ({ kind, comp: Object.assign(new r3.MeshRenderer3D(), set), lights }) as any
 	const counts = (items: any[], shapes = false) => r3.plan_runs(items, shapes).map((r) => `${r.first}+${r.count}@${r.start}`).join(' ')

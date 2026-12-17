@@ -63,6 +63,7 @@ node Main {
 | `Terrain3D` | A heightmap ground: `size`, `resolution`, `height`, and a noise `seed`/`frequency`/`octaves` (or a grayscale `heightmap`). `flat_radius`/`flat_blend`/`flat_height` level a spot for a town. Up to four layers (`layer0`..`layer3` textures or `color0`..`color3`, repeated `tile` times) are mixed by a splat map: sand below `sand_level`, rock on slopes steeper than `rock_slope`, dirt by noise (`dirt_amount`). Methods: `height_at(x, z)`, `normal_at(x, z)`, `paint(x, z, radius, layer, strength)` and `paint_line(...)` for roads, `build()` after changing fields. Casts and receives shadows. |
 | `Skybox3D` | The background sky: an equirectangular `texture` (2:1 panorama), or a procedural sky from `top`, `horizon`, `bottom`, a sun disk (`sun_size`, `sun_color`, placed by the scene's sun) and `clouds`. `rotation`, `brightness`, `tint`, `reflections` (see [Reflections](#reflections-of-the-sky)). Replaces the gradient of `Environment3D`; fog still applies to the scene. |
 | `PostProcess3D` | Grades the finished picture of the 3D world (see [Post-processing](#post-processing)). Off unless a scene has one. |
+| `Shockwave3D` | A growing ring that bends the picture behind it (see [Shock waves](#shock-waves)) |
 
 ## Terrain and sky
 
@@ -99,6 +100,20 @@ With `Skybox3D.reflections` above 0, PBR meshes and skinned models mirror the sk
 - Cel-shaded meshes (`pbr = false`) and terrains do not change.
 - The sky is blurred once, when its picture changes. A painted sky changes with the sun's direction, and painting it takes far longer than the blur, so do not turn the sun every frame: a step now and then is enough.
 - The editor's scene view shows no reflections, as it shows no real shadows.
+
+## Outlines
+
+```
+node Enemy { MeshRenderer3D { mesh = "cube"  outline_width = 3  outline_color = [255, 60, 40] } }
+node Hero { SkinnedModel3D { model = @asset("a3d0f8b1")  outline_width = 2 } }
+```
+
+`outline_width` draws a line around a `MeshRenderer3D` or `SkinnedModel3D`, for the cartoon look or to mark a selection. It is off at 0, the default, and can change at any time from code.
+
+- The width is in pixels of a screen 1080 pixels high and scales with the screen. It is the same near and far, so things in the distance may want a thinner line or none.
+- It needs no `PostProcess3D` and no extra pass: the mesh is drawn a second time, a little larger. Each outlined mesh costs one more draw call (one per group when instanced) and its triangles again.
+- The line is hidden where the mesh is hidden. Inside the shape, lines appear where one part stands in front of another.
+- Only opaque meshes have outlines. Flat shapes (`plane`, `grid`, `disc`) have none, nor do meshes with a negative scale, unless they are `double_sided`.
 
 ## Linear light
 
@@ -146,8 +161,27 @@ node Post { PostProcess3D { exposure = 1.1  saturation = 1.15  contrast = 1.05  
 | `tonemap` | How light brighter than white fits the screen. `soft` (default) bends only the bright end and keeps the other colors; `aces` is the film curve, with more contrast everywhere; `none` cuts it off. |
 | `contrast`, `saturation` | 1 = unchanged; saturation 0 = gray |
 | `tint` | Multiplies the picture |
+| `temperature` | -1 (cold, blue) to 1 (warm, orange); gray keeps its brightness |
+| `lift`, `gamma`, `gain` | Grading of the dark, middle and bright parts (see below) |
+| `lut`, `lut_strength` | A look-up table from an image editor (see below), and how much of it (0..1) |
 | `bloom`, `bloom_threshold`, `bloom_spread` | Bright things glow (see below). `bloom` is the strength, 0 = off |
 | `vignette`, `vignette_radius`, `vignette_color` | How strong the corners are covered (0..1), where that starts (0 = middle, 1 = corners) and with which color |
+| `vignette_softness`, `vignette_roundness` | How it fades: from a hard edge (0) to all the way into the corners (1, the default); from as wide as the screen (0, the default) to a circle (1) |
+| `vignette_center` | Its middle on the screen, `[0, 0]` = top left, `[0.5, 0.5]` = the default |
+
+### Color grading
+
+```
+node Post { PostProcess3D { temperature = 0.2  lift = [0, 14, 26]  gain = [255, 240, 215] } }
+```
+
+`lift` is light added to black and `gain` is the color white becomes, so a bluish `lift` with a warm `gain` gives the teal-and-orange look of films. `gamma` above 1 brightens the middle tones. They work after the tone mapping, on the colors of the screen.
+
+For anything more, use a look-up table:
+
+1. Make a neutral one: `render3d.neutral_lut(16)` returns the pixels of a 256x16 image (`neutral_lut(32)`: 1024x32). Any neutral strip whose first pixel (top left) is black, with red growing to the right and green downward, works too.
+2. Paste it into a screenshot of the game, change the colors of both with an image editor, and cut the strip out again.
+3. Save it as PNG (never JPEG) in the assets and set it as `lut`. An image of another size is reported and ignored.
 
 ### Bloom
 
@@ -162,6 +196,18 @@ node Lamp { MeshRenderer3D { mesh = "sphere"  color = [255, 180, 80]  emissive =
 - It looks best with `linear_light`, where the glow keeps its color.
 - Where the GPU has no half-float targets (WebGL 1) nothing is brighter than white: thresholds above 0.85 count as 0.85, and the glow is weaker.
 - It costs up to 13 small passes, the largest at half the size, and about 3 bytes of GPU memory per pixel.
+
+### Shock waves
+
+```
+node Boom { Transform3D { position = [0, 1, 0] }  Shockwave3D { radius = 8  duration = 0.7 } }
+```
+
+A `Shockwave3D` sends a ring out from its node that bends the picture behind it. Keep one in the scene with `autoplay = false` and call `wave.play_at(pos)` for every explosion, or let a prefab play its own.
+
+- `radius` and `thickness` are in meters, `duration` in seconds, `strength` (0..1) is how far the picture is bent. `color` adds a shine to the ring, as strong as its alpha: on a plain sky or wall, bending alone cannot be seen. `looping` repeats it.
+- It works without a `PostProcess3D`, but draws through the same texture: an active `Shockwave3D` costs that pass and its memory even while no wave runs.
+- The screen shows up to 4 waves at once, the youngest ones. They are drawn over everything, also over things in front of them.
 
 ### Notes
 
@@ -181,8 +227,8 @@ See [models-and-animation.md](models-and-animation.md) for FBX and glTF/GLB impo
 ## Limitations
 
 - Shadows are one directional shadow map (the first sun with `shadows`) around the camera; point lights cast none. Transparent meshes neither cast nor receive them. The editor's scene view draws no shadow maps and no post-processing.
-- Post-processing has no bloom, blur or depth effects yet.
-- PBR has no image-based lighting: reflections come from the sky/ground ambient colors. Lighting is not gamma-corrected.
+- Post-processing has no blur or depth effects yet.
+- PBR meshes mirror only the sky (see [Reflections](#reflections-of-the-sky)), not each other.
 - One UV set per mesh.
 - ASCII FBX is not read. glTF is read without Draco compression or morph targets.
 - The editor's scene view does not show the 3D world.

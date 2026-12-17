@@ -107,6 +107,10 @@ mut:
 	sky_map        SkyMap
 	sky_map_ok     bool
 	sky_map_failed bool
+	// outlines (see outline.v): the shaders by kind of mesh, and the meshes drawn, by the vertex buffer they are for
+	shd_outline    []gfx.Shader
+	outline_failed bool
+	hulls          map[u32]GpuMesh
 	meshes    map[string]GpuMesh
 	prims     map[string]GpuMesh // built-in shapes by name
 	grids     map[int]GpuMesh    // the grid shape by its number of cells
@@ -146,13 +150,13 @@ fn (mut g Gpu) init() bool {
 	g.lang = lang
 	mesh_images := [ShaderImage{'tex_smp', 0}, ShaderImage{'nrm_smp', 0}, ShaderImage{'mr_smp', 0},
 		ShaderImage{'shadow_smp', 1}, ShaderImage{'sky_smp', 0}]
-	g.shd_mesh = make_shader(lang, mesh_vs(lang, .plain), mesh_fs(lang, false), MeshKind.plain.attrs(),
+	g.shd_mesh = make_shader(lang, mesh_vs(lang, .plain, false), mesh_fs(lang, false), MeshKind.plain.attrs(),
 		vs_static_slots, fs_slots, 'velo3d-mesh', mesh_images) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
 	}
-	g.shd_skin = make_shader(lang, mesh_vs(lang, .skinned), mesh_fs(lang, false), MeshKind.skinned.attrs(),
+	g.shd_skin = make_shader(lang, mesh_vs(lang, .skinned, false), mesh_fs(lang, false), MeshKind.skinned.attrs(),
 		vs_skinned_slots, fs_slots, 'velo3d-skinned', mesh_images) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
@@ -164,25 +168,25 @@ fn (mut g Gpu) init() bool {
 		g.failed = true
 		return false
 	}
-	g.shd_sh = make_shader(lang, mesh_vs(lang, .plain), shadow_fs(lang), MeshKind.plain.attrs(), vs_static_slots,
+	g.shd_sh = make_shader(lang, mesh_vs(lang, .plain, false), shadow_fs(lang), MeshKind.plain.attrs(), vs_static_slots,
 		0, 'velo3d-shadow', []ShaderImage{}) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
 	}
-	g.shd_shsk = make_shader(lang, mesh_vs(lang, .skinned), shadow_fs(lang), MeshKind.skinned.attrs(),
+	g.shd_shsk = make_shader(lang, mesh_vs(lang, .skinned, false), shadow_fs(lang), MeshKind.skinned.attrs(),
 		vs_skinned_slots, 0, 'velo3d-shadow-skinned', []ShaderImage{}) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
 	}
-	g.shd_inst = make_shader(lang, mesh_vs(lang, .instanced), mesh_fs(lang, true), MeshKind.instanced.attrs(),
+	g.shd_inst = make_shader(lang, mesh_vs(lang, .instanced, false), mesh_fs(lang, true), MeshKind.instanced.attrs(),
 		vs_inst_slots, fs_slots, 'velo3d-instanced', mesh_images) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
 	}
-	g.shd_shin = make_shader(lang, mesh_vs(lang, .instanced), shadow_fs(lang), MeshKind.instanced.attrs(),
+	g.shd_shin = make_shader(lang, mesh_vs(lang, .instanced, false), shadow_fs(lang), MeshKind.instanced.attrs(),
 		vs_inst_slots, 0, 'velo3d-shadow-instanced', []ShaderImage{}) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
@@ -238,9 +242,10 @@ fn (mut g Gpu) init() bool {
 
 // pipeline: kind 0 = mesh, 1 = skinned mesh, 2 = billboard, 3 = shadow map (mesh), 4 = shadow map (skinned mesh),
 // 5 = the post-processing of the whole picture, 6 = instanced mesh, 7 = shadow map (instanced mesh),
-// 8 = a step of the bloom, 9 = the blur of the sky for reflections.
+// 8 = a step of the bloom, 9 = the blur of the sky for reflections, 10 = outline (mesh), 11 = outline (skinned mesh),
+// 12 = outline (instanced mesh).
 fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
-	to_scene := g.in_scene_pass && kind in [0, 1, 2, 6]
+	to_scene := g.in_scene_pass && kind in [0, 1, 2, 6, 10, 11, 12]
 	// the bloom textures have the scene target's format
 	key := pipeline_key(kind, blend, cull) + if to_scene || kind == 8 { scene_pipeline } else { 0 }
 	if p := g.pips[key] {
@@ -275,6 +280,7 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 			4 { g.shd_shsk }
 			6 { g.shd_inst }
 			7 { g.shd_shin }
+			10, 11, 12 { g.shd_outline[kind - 10] }
 			else { g.shd_mesh }
 		}
 		pd.layout.buffers[0].stride = int(sizeof(Vertex))
@@ -290,7 +296,7 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 			format: .float2
 			offset: 24
 		}
-		if kind == 6 || kind == 7 {
+		if kind in [6, 7, 12] {
 			pd.layout.buffers[1].stride = int(sizeof(Instance))
 			pd.layout.buffers[1].step_func = .per_instance
 			for i in 0 .. 4 {
@@ -312,7 +318,14 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 		}
 	}
 	pd.index_type = .uint32
-	pd.cull_mode = if cull { .back } else { .none }
+	pd.cull_mode = if kind in [10, 11, 12] {
+		// only the far side of the hull shows; a mirroring matrix turns the sides around
+		if cull { gfx.CullMode.front } else { gfx.CullMode.back }
+	} else if cull {
+		gfx.CullMode.back
+	} else {
+		gfx.CullMode.none
+	}
 	pd.face_winding = .ccw
 	// less-equal, depth writes only for opaque geometry
 	C.velo3d_depth(&pd, int(gfx.CompareFunc.less_equal), blend == .opaque)
