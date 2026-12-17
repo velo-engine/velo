@@ -333,6 +333,12 @@ fn build_android(home string, p Project, o MobileOptions) {
 		// vab runs `v` through a shell, hence the quotes around the `|`-separated path.
 		'-f',
 		"-path '${v_path(home)}'",
+		// vab passes `-apk`, which not every V version turns into `$if apk` (reading assets depends on it)
+		'-f',
+		'-d apk',
+		// ... and gg picks desktop GLSL, which phones cannot compile, unless told it runs on GLES 3
+		'-f',
+		'-d sokol_gles3',
 		'-a',
 		extra,
 		'-o',
