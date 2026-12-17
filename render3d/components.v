@@ -230,6 +230,7 @@ pub mut:
 	color   core.Color = core.white
 	// Light the surface gives off (not affected by the sun), and the bright edge seen at grazing angles.
 	emissive     core.Color = core.rgba(0, 0, 0, 255)
+	emissive_strength f32 = 1 // multiplies `emissive`: above 1 it is brighter than white, for PostProcess3D.bloom
 	rim          f32
 	blend        string = 'opaque' @['choices: opaque|alpha|additive']
 	unlit        bool

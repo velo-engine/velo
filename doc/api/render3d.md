@@ -18,9 +18,9 @@ game.run()
 | `Camera3D` | View: `fov`, `near`, `far`, `target`. Methods: `world_to_screen`, `screen_ray`. |
 | `DirectionalLight3D` | `direction`, `color`, `intensity` |
 | `PointLight3D` | `color`, `intensity`, `range`, `flicker` (each mesh is lit by the 4 that matter most to it) |
-| `PostProcess3D` | `exposure`, `tonemap`, `contrast`, `saturation`, `tint`, `vignette`, `vignette_radius`, `vignette_color` |
+| `PostProcess3D` | `exposure`, `tonemap`, `contrast`, `saturation`, `tint`, `vignette`, `vignette_radius`, `vignette_color`, `bloom`, `bloom_threshold`, `bloom_spread` |
 | `Environment3D` | `sky`, `ground`, `ambient`, `fog_density`, fog color, `linear_light` |
-| `MeshRenderer3D` | `mesh` or `texture`/`pattern`, `color`, `emissive`, `rim`, `blend`, `unlit`, `uv_scale`, `uv_scroll`, `shadow`, `grid_cells` |
+| `MeshRenderer3D` | `mesh` or `texture`/`pattern`, `color`, `emissive`, `emissive_strength`, `rim`, `blend`, `unlit`, `uv_scale`, `uv_scroll`, `shadow`, `grid_cells` |
 | `SkinnedModel3D` | `model`, `clip`, `speed`, `looping`, `in_place`, `fade`. Methods: `play(name)`, `clips()`, `hit_flash()`, `bone_world(name) ?Mat4`, `update(dt)`. |
 | `BoneAttach3D` | Keeps a child at a bone of a SkinnedModel3D |
 | `Particles3D` | `preset`, plus every particle field; `emit(n)` |

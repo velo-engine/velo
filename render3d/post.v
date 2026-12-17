@@ -5,7 +5,7 @@ import velo.core
 
 // PostProcess3D — finishes the picture of the 3D world: with an active one in the scene, the world is drawn into a
 // texture first (in high dynamic range where the GPU can, with the window's anti-aliasing) and a last shader
-// grades it: exposure, tone mapping, contrast, saturation, tint and a vignette. The HUD is drawn afterwards and
+// grades it: bloom, exposure, tone mapping, contrast, saturation, tint and a vignette. The HUD is drawn afterwards and
 // stays untouched. Without this component nothing changes and nothing is paid for it.
 //
 //   node Post { PostProcess3D { exposure = 1.1  saturation = 1.15  vignette = 0.35 } }
@@ -22,22 +22,31 @@ pub mut:
 	vignette        f32 // 0..1: how much of vignette_color the corners get
 	vignette_radius f32        = 0.45 // where it starts: 0 = the middle of the screen, 1 = the corners
 	vignette_color  core.Color = core.rgba(0, 0, 0, 255)
+	// Bright things glow into their surroundings.
+	bloom           f32 // how strong the glow is, 0 = off
+	bloom_threshold f32 = 0.9 // what glows: 1 = the white of the screen, light can be brighter than that
+	bloom_spread    f32 = 0.7 // 0..1: from a tight glow to a wide one
 }
 
 // post shader uniforms (vec4 slots)
 const post_grade = 0 // x exposure, y contrast, z saturation, w tone mapping (0 none, 1 soft, 2 aces)
 const post_tint = 1 // rgb, w = vignette strength
 const post_vignette = 2 // rgb, w = vignette radius
-const post_space = 3 // x: what C is (see ColorSpace)
+const post_space = 3 // x: what C is (see ColorSpace), y: how much of the bloom to add
 const post_slots = 4
 
-// the grading, shared by both languages (P = uniforms, C = the scene's color, premultiplied; UV = 0..1 on screen)
+// the grading, shared by both languages (P = uniforms, C = the scene's color, premultiplied; UV = 0..1 on screen,
+// TEX_BLOOM samples the glow)
 const post_body = '
 		float space = P[${post_space}].x;
 		bool light = space > 0.5;
 		vec3 col = max(C.rgb, vec3(0.0));
+		if (P[${post_space}].y > 0.0) {
+			col += TEX_BLOOM(UV).rgb * P[${post_space}].y;
+		}
 		if (light && space < 1.5) {
-			col = to_linear(col); // no half floats here: the picture came encoded
+			// no half floats here: the picture and its glow came encoded
+			col = to_linear(col);
 		}
 		col = col * P[${post_grade}].x * P[${post_tint}].rgb;
 		float cover = 1.0;
@@ -90,11 +99,11 @@ struct fs_in {
 	float2 uv [[user(locn0)]];
 	float4 color [[user(locn1)]];
 };
-fragment float4 main0(fs_in in [[stage_in]], constant params& u [[buffer(0)]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+fragment float4 main0(fs_in in [[stage_in]], constant params& u [[buffer(0)]], texture2d<float> tex [[texture(0)]], texture2d<float> btex [[texture(1)]], sampler smp [[sampler(0)]]) {
 	float2 UV = in.uv;
 	float4 C = tex.sample(smp, UV);
 ${msl_glue(post_body.replace('P[',
-			'u.p['))}
+			'u.p[').replace('TEX_BLOOM(', 'btex.sample(smp, '))}
 	return float4(col, alpha);
 }
 '
@@ -102,6 +111,7 @@ ${msl_glue(post_body.replace('P[',
 	return glsl_header(lang) +
 		'uniform vec4 fs_params[${post_slots}];
 uniform sampler2D tex_smp;
+uniform sampler2D bloom_smp;
 in vec2 v_uv;
 in vec4 v_color;
 layout(location = 0) out vec4 frag_color;
@@ -110,14 +120,14 @@ void main() {
 	vec2 UV = v_uv;
 	vec4 C = texture(tex_smp, UV);
 ${post_body.replace('P[',
-		'fs_params[')}
+		'fs_params[').replace('TEX_BLOOM(', 'texture(bloom_smp, ')}
 	frag_color = vec4(col, alpha);
 }
 '
 }
 
 // post_uniforms: the shader's numbers, kept inside the ranges it can handle.
-fn (p &PostProcess3D) post_uniforms(space ColorSpace) []f32 {
+fn (p &PostProcess3D) post_uniforms(space ColorSpace, bloom bool) []f32 {
 	mode := match p.tonemap {
 		'aces' { f32(2) }
 		'none' { f32(0) }
@@ -127,7 +137,11 @@ fn (p &PostProcess3D) post_uniforms(space ColorSpace) []f32 {
 	v := color4(p.vignette_color, 1)
 	return [at_least(p.exposure, 0), at_least(p.contrast, 0.01), at_least(p.saturation, 0), mode,
 		t[0], t[1], t[2], between(p.vignette, 0, 1), v[0], v[1], v[2],
-		between(p.vignette_radius, 0, 0.99), f32(int(space)), 0, 0, 0]
+		between(p.vignette_radius, 0, 0.99), f32(int(space)), if bloom {
+			at_least(p.bloom, 0)
+		} else {
+			f32(0)
+		}, 0, 0]
 }
 
 fn at_least(v f32, lo f32) f32 {
@@ -160,7 +174,10 @@ fn (mut g Gpu) ensure_post(w int, h int) bool {
 	}
 	if !g.post_ok {
 		g.shd_post = make_shader(g.lang, billboard_vs(g.lang), post_fs(g.lang),
-			['position', 'uv', 'color'], 4, post_slots, 'velo3d-post', [ShaderImage{'tex_smp', 0}]) or {
+			['position', 'uv', 'color'], 4, post_slots, 'velo3d-post', [
+				ShaderImage{'tex_smp', 0},
+				ShaderImage{'bloom_smp', 0},
+			]) or {
 			eprintln('[render3d] ${err}')
 			g.post_failed = true
 			return false
@@ -247,6 +264,7 @@ fn (t &SceneTarget) destroy() {
 // free_scene_target gives the memory back (the size changed, or the scene has no PostProcess3D any more). The format
 // is remembered: the pipelines made for it stay good.
 fn (mut g Gpu) free_scene_target() {
+	g.free_bloom()
 	if g.scene.w == 0 {
 		return
 	}
@@ -298,34 +316,40 @@ fn (mut r Renderer3D) render_scene_target(scene &core.Scene, width int, height i
 	})
 	r.gpu.in_scene_pass = false
 	gfx.end_pass()
+	r.render_bloom()
 	r.post_on = true
 }
 
-// draw_post puts the graded picture on the window.
-fn (mut r Renderer3D) draw_post(width int, height int) {
-	gfx.apply_viewport(0, 0, width, height, true)
-	gfx.apply_scissor_rect(0, 0, width, height, true)
+// screen_quad appends a quad that fills the target to the billboard buffer and returns its offset there.
+fn (mut r Renderer3D) screen_quad() ?int {
 	// the texture's first row is the bottom of the picture on OpenGL, its top on Metal
 	top, bottom := if r.gpu.lang == .msl { f32(0), f32(1) } else { f32(1), f32(0) }
 	white := pack_color(core.white)
 	verts := [BVertex{-1, 1, 0, 0, top, white}, BVertex{-1, -1, 0, 0, bottom, white},
 		BVertex{1, -1, 0, 1, bottom, white}, BVertex{1, 1, 0, 1, top, white}]
 	if gfx.query_buffer_overflow(r.gpu.bb_vbuf) {
-		return
+		return none
 	}
 	off := gfx.append_buffer(r.gpu.bb_vbuf, &gfx.Range{
 		ptr:  verts.data
 		size: uint(verts.len * int(sizeof(BVertex)))
 	})
 	if gfx.query_buffer_overflow(r.gpu.bb_vbuf) {
-		return
+		return none
 	}
-	gfx.apply_pipeline(r.gpu.pipeline(5, if r.clear_to_fog { Blend.opaque } else { Blend.alpha }, false))
+	return off
+}
+
+// draw_screen fills the target with a shader over some textures. `quad` comes from screen_quad.
+fn (mut r Renderer3D) draw_screen(pip gfx.Pipeline, imgs []gfx.Image, quad int, fs &f32, fs_len int) {
+	gfx.apply_pipeline(pip)
 	mut b := gfx.Bindings{}
 	b.vertex_buffers[0] = r.gpu.bb_vbuf
-	b.vertex_buffer_offsets[0] = off
+	b.vertex_buffer_offsets[0] = quad
 	b.index_buffer = r.gpu.bb_ibuf
-	b.fs.images[0] = r.gpu.scene.img
+	for i, img in imgs {
+		b.fs.images[i] = img
+	}
 	b.fs.samplers[0] = r.gpu.smp_clamp
 	gfx.apply_bindings(&b)
 	mvp := core.Mat4.identity()
@@ -333,12 +357,22 @@ fn (mut r Renderer3D) draw_post(width int, height int) {
 		ptr:  &mvp.m[0]
 		size: 64
 	})
-	fs := r.post.post_uniforms(r.space)
 	gfx.apply_uniforms(.fs, 0, &gfx.Range{
-		ptr:  fs.data
-		size: uint(fs.len * 4)
+		ptr:  fs
+		size: uint(fs_len * 4)
 	})
 	gfx.draw(0, 6, 1)
 	r.draw_calls++
 	r.triangles += 2
+}
+
+// draw_post puts the graded picture on the window.
+fn (mut r Renderer3D) draw_post(width int, height int) {
+	gfx.apply_viewport(0, 0, width, height, true)
+	gfx.apply_scissor_rect(0, 0, width, height, true)
+	quad := r.screen_quad() or { return }
+	pip := r.gpu.pipeline(5, if r.clear_to_fog { Blend.opaque } else { Blend.alpha }, false)
+	glow := if r.bloom_on { r.gpu.bloom[0].img } else { r.gpu.white }
+	fs := r.post.post_uniforms(r.space, r.bloom_on)
+	r.draw_screen(pip, [r.gpu.scene.img, glow], quad, fs.data, fs.len)
 }

@@ -567,13 +567,19 @@ async function render3d_tests() {
 	check('render3d: the ground takes the lights near the eye', xs(r3.strongest_lights([...far, ...near].map((l) => ({ ...l, power: 1 })), v(0, 0, 0), 0, false, v(102, 0, 0))) === '102,101,103,100')
 	check('render3d: sRGB curve', r3.to_linear(0) === 0 && Math.abs(r3.to_linear(0.5) - 0.214) < 0.0005 && Math.abs(r3.to_linear(1) - 1) < 1e-6)
 	check('render3d: linear light is off by default', !new r3.Environment3D().linear_light)
+	const sizes = r3.bloom_sizes(1920, 1080)
+	check('render3d: bloom sizes', sizes[0].join() === '960,540' && sizes[sizes.length - 1].join() === '15,8' && r3.bloom_sizes(8, 8).length === 1 && r3.bloom_sizes(1, 1).length === 0)
+	const glow = new r3.PostProcess3D()
+	check('render3d: bloom is off by default', glow.bloom === 0)
+	glow.bloom_threshold = 2
+	check('render3d: bloom threshold stays below white without half floats', glow.bloom_range(0, false)[0] < 1 && glow.bloom_range(0, true)[0] > 1)
 	// instancing: what may share a draw call
 	const item = (set: object, lights: unknown[] = [], kind = 'mesh') => ({ kind, comp: Object.assign(new r3.MeshRenderer3D(), set), lights }) as any
 	const counts = (items: any[], shapes = false) => r3.plan_runs(items, shapes).map((r) => `${r.first}+${r.count}@${r.start}`).join(' ')
 	const red = core.rgba(255, 0, 0, 255)
 	check('render3d: copies differ in color', counts([item({}), item({ color: red }), item({ mesh: 'sphere' }), item({}), item({})]) === '0+2@0 2+1@2 3+2@2')
 	const l = light(1, 1)
-	const looks = [{ pbr: true }, { unlit: true }, { rim: 1 }, { emissive: red }, { metallic: 1 }, { roughness: 0.1 }, { pattern: 'grid' }, { uv_scale: core.vec2(2, 1) }, { uv_offset: core.vec2(0.5, 0) }, { double_sided: true }, { receive_shadow: false }, { normal_strength: 2 }]
+	const looks = [{ pbr: true }, { unlit: true }, { rim: 1 }, { emissive: red }, { emissive_strength: 2 }, { metallic: 1 }, { roughness: 0.1 }, { pattern: 'grid' }, { uv_scale: core.vec2(2, 1) }, { uv_offset: core.vec2(0.5, 0) }, { double_sided: true }, { receive_shadow: false }, { normal_strength: 2 }]
 	for (const set of looks) {
 		const pair = [item({}), item(set)]
 		check(`render3d: ${Object.keys(set)[0]} keeps meshes apart`, counts(pair) === '0+1@0 1+1@0')

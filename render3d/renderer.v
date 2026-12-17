@@ -38,6 +38,7 @@ mut:
 	sky           &Skybox3D = unsafe { nil } // the first active Skybox3D of this frame
 	post          &PostProcess3D = unsafe { nil } // the first active PostProcess3D of this frame
 	post_on       bool // the world is already drawn into the scene target (see post.v)
+	bloom_on bool // and the glow in Gpu.bloom[0] belongs to it
 pub mut:
 	draw_calls int
 	triangles  int
@@ -834,7 +835,7 @@ fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4, 
 	blend := blend_from(c.blend)
 	// copies bring their own color
 	tint := r.rgba(if copies.count > 1 { core.white } else { c.color }, 1)
-	fs_em := r.rgba(c.emissive, 1)
+	fs_em := r.rgba(c.emissive, c.emissive_strength)
 	r.set_fs(fs_emissive, [fs_em[0], fs_em[1], fs_em[2], r.level(c.rim)]!)
 	r.set_fs(fs_uv, [c.uv_scale.x, c.uv_scale.y, c.uv_offset.x, c.uv_offset.y]!)
 	r.fs[fs_fog * 4 + 3] = if c.unlit { f32(1) } else { f32(0) }

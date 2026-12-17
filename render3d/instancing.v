@@ -84,7 +84,7 @@ fn same_look(a DrawItem, b DrawItem) bool {
 	if x.pbr != y.pbr || x.unlit != y.unlit || x.double_sided != y.double_sided
 		|| x.receive_shadow != y.receive_shadow || x.rim != y.rim || x.metallic != y.metallic
 		|| x.roughness != y.roughness || x.normal_strength != y.normal_strength
-		|| x.emissive != y.emissive || x.uv_scale != y.uv_scale || x.uv_offset != y.uv_offset {
+		|| x.emissive != y.emissive || x.emissive_strength != y.emissive_strength || x.uv_scale != y.uv_scale || x.uv_offset != y.uv_offset {
 		return false
 	}
 	if a.lit_by != b.lit_by {
@@ -125,8 +125,8 @@ fn look_state(it DrawItem) u64 {
 	h = mix(h, u64(c.normal_map.id.hash()))
 	h = mix(h, u64(c.metal_rough_map.id.hash()))
 	h = mix(h, u64(pack_color(c.emissive)))
-	for v in [c.rim, c.metallic, c.roughness, c.normal_strength, c.uv_scale.x, c.uv_scale.y,
-		c.uv_offset.x, c.uv_offset.y]! {
+	for v in [c.rim, c.emissive_strength, c.metallic, c.roughness, c.normal_strength, c.uv_scale.x,
+		c.uv_scale.y, c.uv_offset.x, c.uv_offset.y]! {
 		h = mix_f(h, v)
 	}
 	h = mix(h, u64(int(c.pbr) | int(c.unlit) << 1 | int(c.receive_shadow) << 2))

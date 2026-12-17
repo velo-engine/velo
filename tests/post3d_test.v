@@ -12,7 +12,7 @@ fn test_post_process_loads_from_a_scene() {
 		os.rmdir_all(dir) or {}
 	}
 	os.write_file(os.join_path(dir, 'main.scene'), 'node Main {
-  node Post { PostProcess3D { tonemap = "aces"  exposure = 1.5  tint = [255, 240, 220] } }
+  node Post { PostProcess3D { tonemap = "aces"  exposure = 1.5  bloom = 0.5  tint = [255, 240, 220] } }
   node Plain { PostProcess3D { } }
 }') or {
 		panic(err)
@@ -25,12 +25,24 @@ fn test_post_process_loads_from_a_scene() {
 	p := component(scene, 'Post')
 	assert p.tonemap == 'aces'
 	assert p.exposure == 1.5
+	assert p.bloom == 0.5
 	assert p.tint == core.rgba(255, 240, 220, 255)
 	// the defaults leave everything but the brightest light alone
 	d := component(scene, 'Plain')
 	assert d.tonemap == 'soft'
 	assert d.exposure == 1 && d.contrast == 1 && d.saturation == 1 && d.vignette == 0
 	assert d.tint == core.white
+	assert d.bloom == 0
+}
+
+fn test_bloom_covers_the_same_part_of_every_screen() {
+	full_hd := render3d.bloom_sizes(1920, 1080)
+	assert full_hd[0] == [960, 540]!
+	assert full_hd.last() == [15, 8]!
+	assert render3d.bloom_sizes(960, 540).len == full_hd.len - 1
+	assert render3d.bloom_sizes(8, 8).len == 1
+	assert render3d.bloom_sizes(16384, 16384).len == 7
+	assert render3d.bloom_sizes(1, 1).len == 0
 }
 
 fn component(scene &core.Scene, name string) &render3d.PostProcess3D {

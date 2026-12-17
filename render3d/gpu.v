@@ -10,6 +10,7 @@ import velo.model3d
 
 fn C.velo3d_depth(desc &gfx.PipelineDesc, compare int, write bool)
 fn C.velo3d_shadow_target(desc &gfx.PipelineDesc)
+fn C.velo3d_color_target(d &gfx.PipelineDesc, format int)
 fn C.velo3d_scene_target(d &gfx.PipelineDesc, format int, samples int)
 
 // Vertex — the mesh vertex layout (64 bytes).
@@ -96,6 +97,10 @@ mut:
 	post_ok       bool
 	post_failed   bool
 	scene         SceneTarget
+	shd_bloom     gfx.Shader // see bloom.v
+	bloom_ok      bool
+	bloom_failed  bool
+	bloom         []BloomLevel // made for `scene`, from large to small
 	in_scene_pass bool // drawing into `scene`: its pipelines have another color format than the window's
 	meshes    map[string]GpuMesh
 	prims     map[string]GpuMesh // built-in shapes by name
@@ -227,17 +232,23 @@ fn (mut g Gpu) init() bool {
 }
 
 // pipeline: kind 0 = mesh, 1 = skinned mesh, 2 = billboard, 3 = shadow map (mesh), 4 = shadow map (skinned mesh),
-// 5 = the post-processing of the whole picture, 6 = instanced mesh, 7 = shadow map (instanced mesh).
+// 5 = the post-processing of the whole picture, 6 = instanced mesh, 7 = shadow map (instanced mesh),
+// 8 = a step of the bloom.
 fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 	to_scene := g.in_scene_pass && kind in [0, 1, 2, 6]
-	key := pipeline_key(kind, blend, cull) + if to_scene { scene_pipeline } else { 0 }
+	// the bloom textures have the scene target's format
+	key := pipeline_key(kind, blend, cull) + if to_scene || kind == 8 { scene_pipeline } else { 0 }
 	if p := g.pips[key] {
 		return p
 	}
 	mut pd := gfx.PipelineDesc{}
 	unsafe { vmemset(&pd, 0, int(sizeof(pd))) }
-	if kind == 2 || kind == 5 {
-		pd.shader = if kind == 2 { g.shd_bb } else { g.shd_post }
+	if kind in [2, 5, 8] {
+		pd.shader = match kind {
+			2 { g.shd_bb }
+			5 { g.shd_post }
+			else { g.shd_bloom }
+		}
 		pd.layout.buffers[0].stride = int(sizeof(BVertex))
 		pd.layout.attrs[0] = gfx.VertexAttrDesc{
 			format: .float3
@@ -327,6 +338,9 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 		// over everything; its colors are premultiplied
 		C.velo3d_depth(&pd, int(gfx.CompareFunc.always), false)
 		pd.colors[0].blend.src_factor_rgb = .one
+	} else if kind == 8 {
+		C.velo3d_depth(&pd, int(gfx.CompareFunc.always), false)
+		C.velo3d_color_target(&pd, int(g.scene.format))
 	} else if to_scene {
 		C.velo3d_scene_target(&pd, int(g.scene.format), g.scene.samples)
 	}

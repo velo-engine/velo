@@ -55,7 +55,7 @@ node Main {
 | `DirectionalLight3D` | The sun: `direction`, `color`, `intensity`. `shadows = true` turns on real-time shadow maps (`shadow_distance`, `shadow_strength`, `shadow_bias`, `shadow_resolution`). |
 | `PointLight3D` | Light from the node, fading out at `range`. `flicker` for fire. A scene can have any number; each mesh is lit by the 4 that matter most to it (see [Point lights](#point-lights)). |
 | `Environment3D` | Sky and ground ambient light, distance fog, and `linear_light` (see below). The background is a sky gradient in the fog color. |
-| `MeshRenderer3D` | A built-in shape (`cube`, `sphere`, `cylinder`, `cone`, `capsule`, `plane`, `torus`, `ring`, `disc`, `grid`) or a model. Fields: `texture` or a built-in `pattern`, `color`, `emissive`, `rim`, `blend` (`opaque`, `alpha`, `additive`), `unlit`, `uv_scale`, `uv_scroll`, `shadow` (blob), `cast_shadow`, `receive_shadow`, and the material fields `pbr`, `metallic`, `roughness`, `normal_map`, `metal_rough_map`, `normal_strength`. |
+| `MeshRenderer3D` | A built-in shape (`cube`, `sphere`, `cylinder`, `cone`, `capsule`, `plane`, `torus`, `ring`, `disc`, `grid`) or a model. Fields: `texture` or a built-in `pattern`, `color`, `emissive`, `emissive_strength`, `rim`, `blend` (`opaque`, `alpha`, `additive`), `unlit`, `uv_scale`, `uv_scroll`, `shadow` (blob), `cast_shadow`, `receive_shadow`, and the material fields `pbr`, `metallic`, `roughness`, `normal_map`, `metal_rough_map`, `normal_strength`. |
 | `SkinnedModel3D` | An animated model. Fields: `clip`, `speed`, `looping`, `in_place` (drops the clip's root motion), `fade` (cross-fade on `play(name)`), `color`, `emissive`, `rim`, `cast_shadow`, `receive_shadow`, `pbr`, `normal_strength`. Methods: `hit_flash()`, `bone_world(name)`. |
 | `BoneAttach3D` | Keeps a child node at a bone (weapons, hand effects) |
 | `Particles3D` | Camera-facing particles. Presets: `fire`, `smoke`, `sparkle`, `magic`, `dust`, `explosion`, `fireflies`, `portal`, `snow`, `rain`, `heal`, `embers`. Every field can also be set by hand. `emit(n)` makes bursts at the node; `emit_at(pos, n, dir)` bursts at a world position, optionally pushed along `dir` (one emitter can serve every hit spark in a scene). |
@@ -106,7 +106,7 @@ Colors and textures are still given as they look on the screen. The same light n
 
 Opaque `MeshRenderer3D`s that look the same are drawn together, in one draw call per mesh (instancing), also into the shadow map. Nothing has to be set up. A forest of 1500 trees made of two shapes takes about 16 draw calls.
 
-- Copies may differ in **place, rotation, scale and `color`**. Everything else must be equal: the mesh or model, textures and pattern, `emissive`, `rim`, the PBR fields, `uv_scale` and the current UV offset, `unlit`, `double_sided`, `receive_shadow`, and which point lights reach them.
+- Copies may differ in **place, rotation, scale and `color`**. Everything else must be equal: the mesh or model, textures and pattern, `emissive`, `emissive_strength`, `rim`, the PBR fields, `uv_scale` and the current UV offset, `unlit`, `double_sided`, `receive_shadow`, and which point lights reach them.
 - So vary `color` rather than `emissive` or `roughness` between copies, and keep the ranges of point lights short.
 - Skinned models, terrains and transparent meshes are drawn one by one.
 - `Renderer3D.draw_calls`, `shadow_draw_calls` and `instanced` show the effect; `Renderer3D.instancing = false` turns it off for comparison. In the web build `draw_calls` includes the shadow map's.
@@ -131,7 +131,24 @@ node Post { PostProcess3D { exposure = 1.1  saturation = 1.15  contrast = 1.05  
 | `tonemap` | How light brighter than white fits the screen. `soft` (default) bends only the bright end and keeps the other colors; `aces` is the film curve, with more contrast everywhere; `none` cuts it off. |
 | `contrast`, `saturation` | 1 = unchanged; saturation 0 = gray |
 | `tint` | Multiplies the picture |
+| `bloom`, `bloom_threshold`, `bloom_spread` | Bright things glow (see below). `bloom` is the strength, 0 = off |
 | `vignette`, `vignette_radius`, `vignette_color` | How strong the corners are covered (0..1), where that starts (0 = middle, 1 = corners) and with which color |
+
+### Bloom
+
+```
+node Post { PostProcess3D { bloom = 0.6 } }
+node Lamp { MeshRenderer3D { mesh = "sphere"  color = [255, 180, 80]  emissive = [255, 180, 80]  emissive_strength = 4 } }
+```
+
+- `bloom_threshold` is how bright a thing must be to glow: 1 is the white of the screen, 0.9 the default. `bloom_spread` goes from a tight glow (0) to a wide one (1).
+- `MeshRenderer3D.emissive_strength` multiplies `emissive`. Above 1 the mesh is brighter than white and glows more.
+- In daylight, white ground and bright sky are over the default threshold and the picture washes out. Raise `bloom_threshold` to about 1.6 and give the lamps an `emissive_strength` of about 4: then only they glow.
+- It looks best with `linear_light`, where the glow keeps its color.
+- Where the GPU has no half-float targets (WebGL 1) nothing is brighter than white: thresholds above 0.85 count as 0.85, and the glow is weaker.
+- It costs up to 13 small passes, the largest at half the size, and about 3 bytes of GPU memory per pixel.
+
+### Notes
 
 - Set `enabled = false` on the component to switch it off at run time, e.g. from a quality setting; the texture's memory is given back.
 - The texture holds half floats where the GPU can render them, so highlights above white survive until tone mapping; otherwise it is rgba8. It keeps the window's anti-aliasing (`msaa`) on desktop and mobile. The web build anti-aliases the 3D world the same way (see [WebGL](../platforms/webgl.md)).

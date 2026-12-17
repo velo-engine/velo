@@ -210,6 +210,7 @@ export class MeshRenderer3D extends core.Component {
 		{ name: 'pattern', type: 'string', choices: ['none', 'checker', 'grid', 'tiles', 'noise', 'stripes'] },
 		{ name: 'color', type: 'Color' },
 		{ name: 'emissive', type: 'Color' },
+		{ name: 'emissive_strength', type: 'f32' },
 		{ name: 'rim', type: 'f32' },
 		{ name: 'blend', type: 'string', choices: ['opaque', 'alpha', 'additive'] },
 		{ name: 'unlit', type: 'bool' },
@@ -234,6 +235,7 @@ export class MeshRenderer3D extends core.Component {
 	pattern = 'none' // a built-in texture
 	color = core.white.clone()
 	emissive = rgba(0, 0, 0, 255)
+	emissive_strength = 1 // above 1 it is brighter than white, for PostProcess3D.bloom
 	rim = 0
 	blend = 'opaque'
 	unlit = false
@@ -1220,13 +1222,89 @@ void main() {
 const post_grade = 0 // x exposure, y contrast, z saturation, w tone mapping (0 none, 1 soft, 2 aces)
 const post_tint = 1 // rgb, w = vignette strength
 const post_vignette = 2 // rgb, w = vignette radius
-const post_space = 3 // x: what C is (see ColorSpace)
+const post_space = 3 // x: what C is (see ColorSpace), y: how much of the bloom to add
 const post_slots = 4
+
+// Bloom (render3d/bloom.v): the bright part of the picture goes down a chain of textures, each half as large as the
+// one before, and back up, where every level is mixed with the blurred, larger glow of the level below.
+const bloom_step = 0 // xy one texel of the source, z what to do (see bloom_*), w the share of the level below
+const bloom_cut = 1 // xy the brightness where the glow begins and where it is complete
+const bloom_slots = 2
+
+const bloom_bright = 0 // take the bright part, half the size
+const bloom_down = 1 // half the size
+const bloom_up = 2 // twice the size
+
+const max_bloom_levels = 7
+
+const bloom_fs =
+	glsl_header +
+	`uniform vec4 fs_params[${bloom_slots}];
+uniform sampler2D tex_smp;
+in vec2 v_uv;
+in vec4 v_color;
+layout(location = 0) out vec4 frag_color;
+void main() {
+	vec2 UV = v_uv;
+	vec2 px = fs_params[${bloom_step}].xy;
+	vec4 res;
+	if (fs_params[${bloom_step}].z > 1.5) {
+		// a 3x3 tent: no blocks from the small texture
+		vec3 s = texture(tex_smp, UV).rgb * 4.0;
+		s += (texture(tex_smp, UV + vec2(px.x, 0.0)).rgb + texture(tex_smp, UV - vec2(px.x, 0.0)).rgb) * 2.0;
+		s += (texture(tex_smp, UV + vec2(0.0, px.y)).rgb + texture(tex_smp, UV - vec2(0.0, px.y)).rgb) * 2.0;
+		s += texture(tex_smp, UV + px).rgb + texture(tex_smp, UV - px).rgb;
+		s += texture(tex_smp, UV + vec2(px.x, -px.y)).rgb + texture(tex_smp, UV + vec2(-px.x, px.y)).rgb;
+		res = vec4(s / 16.0, fs_params[${bloom_step}].w);
+	} else {
+		vec3 a = texture(tex_smp, UV).rgb;
+		vec3 b = texture(tex_smp, UV + px).rgb;
+		vec3 c = texture(tex_smp, UV - px).rgb;
+		vec3 d = texture(tex_smp, UV + vec2(px.x, -px.y)).rgb;
+		vec3 e = texture(tex_smp, UV + vec2(-px.x, px.y)).rgb;
+		if (fs_params[${bloom_step}].z > 0.5) {
+			res = vec4((a * 4.0 + b + c + d + e) / 8.0, 1.0);
+		} else {
+			// half floats may hold infinite highlights; a single very bright pixel counts less, or it would flicker
+			a = clamp(a, 0.0, 1000.0);
+			b = clamp(b, 0.0, 1000.0);
+			c = clamp(c, 0.0, 1000.0);
+			d = clamp(d, 0.0, 1000.0);
+			e = clamp(e, 0.0, 1000.0);
+			float wa = 4.0 / (1.0 + max(a.r, max(a.g, a.b)));
+			float wb = 1.0 / (1.0 + max(b.r, max(b.g, b.b)));
+			float wc = 1.0 / (1.0 + max(c.r, max(c.g, c.b)));
+			float wd = 1.0 / (1.0 + max(d.r, max(d.g, d.b)));
+			float we = 1.0 / (1.0 + max(e.r, max(e.g, e.b)));
+			vec3 s = (a * wa + b * wb + c * wc + d * wd + e * we) / (wa + wb + wc + wd + we);
+			float top = max(s.r, max(s.g, s.b));
+			// a thing over the threshold glows with all of its light, not only with what it has above
+			res = vec4(s * smoothstep(fs_params[${bloom_cut}].x, fs_params[${bloom_cut}].y, top), 1.0);
+		}
+	}
+	frag_color = res;
+}
+`
+
+// bloom_sizes: the sizes of the chain for a picture. The smallest level is about 10 pixels high whatever the
+// resolution, so the glow covers the same part of the screen everywhere.
+export function bloom_sizes(w: number, h: number): [number, number][] {
+	const sizes: [number, number][] = []
+	let lw = w >> 1
+	let lh = h >> 1
+	while (sizes.length < max_bloom_levels && lw > 0 && lh > 0 && (sizes.length === 0 || lh >= 8)) {
+		sizes.push([lw, lh])
+		lw >>= 1
+		lh >>= 1
+	}
+	return sizes
+}
 
 const post_fs =
 	glsl_header +
 	`uniform vec4 fs_params[${post_slots}];
 uniform sampler2D tex_smp;
+uniform sampler2D bloom_smp;
 in vec2 v_uv;
 in vec4 v_color;
 layout(location = 0) out vec4 frag_color;
@@ -1237,8 +1315,12 @@ void main() {
 	float space = fs_params[${post_space}].x;
 	bool light = space > 0.5;
 	vec3 col = max(C.rgb, vec3(0.0));
+	if (fs_params[${post_space}].y > 0.0) {
+		col += texture(bloom_smp, UV).rgb * fs_params[${post_space}].y;
+	}
 	if (light && space < 1.5) {
-		col = to_linear(col); // no half floats here: the picture came encoded
+		// no half floats here: the picture and its glow came encoded
+		col = to_linear(col);
 	}
 	col = col * fs_params[${post_grade}].x * fs_params[${post_tint}].rgb;
 	float cover = 1.0;
@@ -1315,6 +1397,9 @@ export class PostProcess3D extends core.Component {
 		{ name: 'vignette', type: 'f32' },
 		{ name: 'vignette_radius', type: 'f32' },
 		{ name: 'vignette_color', type: 'Color' },
+		{ name: 'bloom', type: 'f32' },
+		{ name: 'bloom_threshold', type: 'f32' },
+		{ name: 'bloom_spread', type: 'f32' },
 	]
 	exposure = 1
 	tonemap = 'soft'
@@ -1324,8 +1409,20 @@ export class PostProcess3D extends core.Component {
 	vignette = 0
 	vignette_radius = 0.45
 	vignette_color = rgba(0, 0, 0, 255)
+	// bright things glow into their surroundings
+	bloom = 0 // how strong the glow is, 0 = off
+	bloom_threshold = 0.9 // what glows: 1 = the white of the screen, light can be brighter than that
+	bloom_spread = 0.7 // 0..1: from a tight glow to a wide one
 
-	post_uniforms(space: number): Float32Array {
+	// bloom_range: where the glow begins and where it is complete, in the numbers the picture is made of.
+	bloom_range(space: number, half_floats: boolean): [number, number] {
+		let t = Math.max(0, this.bloom_threshold)
+		if (!half_floats) t = Math.min(t, 0.85) // rgba8 ends at white: a higher threshold would leave nothing
+		if (space === space_linear) t = to_linear(t)
+		return [t * 0.8, Math.max(t * 1.2, 0.001)]
+	}
+
+	post_uniforms(space: number, bloom: boolean): Float32Array {
 		const mode = this.tonemap === 'aces' ? 2 : this.tonemap === 'none' ? 0 : 1
 		const t = light3(this.tint, 1, space !== space_display)
 		const v = this.vignette_color
@@ -1334,7 +1431,7 @@ export class PostProcess3D extends core.Component {
 			Math.max(0, this.exposure), Math.max(0.01, this.contrast), Math.max(0, this.saturation), mode,
 			t[0], t[1], t[2], between(this.vignette, 0, 1),
 			v.r / 255, v.g / 255, v.b / 255, between(this.vignette_radius, 0, 0.99),
-			space, 0, 0, 0,
+			space, bloom ? Math.max(0, this.bloom) : 0, 0, 0,
 		])
 	}
 }
@@ -1390,9 +1487,20 @@ interface SceneTarget {
 	// multisampled: `fb` draws into `color`, resolve_scene_target copies it to `tex` through `resolve_fb`
 	color: WebGLRenderbuffer | null
 	resolve_fb: WebGLFramebuffer | null
+	bloom: BloomLevel[] // from large to small, made when a PostProcess3D first wants it
+}
+
+interface BloomLevel {
+	w: number
+	h: number
+	fb: WebGLFramebuffer
+	tex: WebGLTexture
 }
 
 const max_billboards = 16384
+
+// screen_quad: billboard vertices that fill the target.
+const screen_quad = [-1, 1, 0, 0, 1, 0xffffffff, -1, -1, 0, 0, 0, 0xffffffff, 1, -1, 0, 1, 0, 0xffffffff, 1, 1, 0, 1, 1, 0xffffffff]
 const INST_FLOATS = 16 // three rows of the model matrix, the tint
 const BB_FLOATS = 6 // x y z u v rgba8 per vertex (24 bytes)
 
@@ -1410,6 +1518,8 @@ class Gpu {
 	derivatives = false
 	shadow: ShadowMap | null = null
 	post_prog: Program | null = null // PostProcess3D, made when a scene first uses one
+	bloom_prog: Program | null = null
+	bloom_failed = false
 	post_failed = false
 	target_failed = false
 	scene: SceneTarget | null = null
@@ -1503,6 +1613,7 @@ class Gpu {
 		gl.uniform1i(gl.getUniformLocation(prog, 'nrm_smp'), 1)
 		gl.uniform1i(gl.getUniformLocation(prog, 'mr_smp'), 2)
 		gl.uniform1i(gl.getUniformLocation(prog, 'shadow_smp'), 3)
+		gl.uniform1i(gl.getUniformLocation(prog, 'bloom_smp'), 1) // the post shader has no normal map
 		return { prog, vs_params: gl.getUniformLocation(prog, 'vs_params'), fs_params: gl.getUniformLocation(prog, 'fs_params') }
 	}
 
@@ -1605,6 +1716,53 @@ class Gpu {
 		return null
 	}
 
+	// target_texture: an empty texture to draw into.
+	target_texture(w: number, h: number, float: boolean): WebGLTexture {
+		const gl = this.gl
+		const gl2 = gl as unknown as WebGL2RenderingContext
+		const tex = gl.createTexture()!
+		gl.bindTexture(gl.TEXTURE_2D, tex)
+		if (float) gl2.texImage2D(gl2.TEXTURE_2D, 0, float ? gl2.RGBA16F : gl2.RGBA8, w, h, 0, gl2.RGBA, gl2.HALF_FLOAT, null)
+		else if (this.webgl2) gl2.texImage2D(gl2.TEXTURE_2D, 0, float ? gl2.RGBA16F : gl2.RGBA8, w, h, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, null)
+		else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+		return tex
+	}
+
+	// ensure_bloom makes the bloom shader and the chain of textures of a scene target. false when the browser cannot:
+	// no glow then. It changes the bound framebuffer.
+	ensure_bloom(t: SceneTarget): boolean {
+		if (this.bloom_failed) return false
+		if (t.bloom.length > 0) return true
+		const gl = this.gl
+		try {
+			if (this.bloom_prog === null) this.bloom_prog = this.program(billboard_vs, bloom_fs, ['position', 'uv', 'color'], 'bloom')
+			for (const [w, h] of bloom_sizes(t.w, t.h)) {
+				const l: BloomLevel = { w, h, tex: this.target_texture(w, h, t.float), fb: gl.createFramebuffer()! }
+				t.bloom.push(l)
+				gl.bindFramebuffer(gl.FRAMEBUFFER, l.fb)
+				gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, l.tex, 0)
+				if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('no textures for PostProcess3D.bloom')
+			}
+		} catch (e) {
+			console.error(`[render3d] ${V.as_error(e).message}`)
+			this.free_bloom(t)
+			this.bloom_failed = true
+		}
+		return t.bloom.length > 0
+	}
+
+	free_bloom(t: SceneTarget) {
+		for (const l of t.bloom) {
+			this.gl.deleteFramebuffer(l.fb)
+			this.gl.deleteTexture(l.tex)
+		}
+		t.bloom = []
+	}
+
 	make_scene_target(w: number, h: number, float: boolean, samples: number): SceneTarget | null {
 		const gl = this.gl
 		const gl2 = gl as unknown as WebGL2RenderingContext
@@ -1614,22 +1772,14 @@ class Gpu {
 			samples = Math.min(samples, offered !== null && offered.length > 0 ? offered[0] : 1)
 			if (samples <= 1) return null // the caller tries again without
 		}
-		const tex = gl.createTexture()!
-		gl.bindTexture(gl.TEXTURE_2D, tex)
-		if (float) gl2.texImage2D(gl2.TEXTURE_2D, 0, format, w, h, 0, gl2.RGBA, gl2.HALF_FLOAT, null)
-		else if (this.webgl2) gl2.texImage2D(gl2.TEXTURE_2D, 0, format, w, h, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, null)
-		else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+		const tex = this.target_texture(w, h, float)
 		const prev = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
 		const depth_format = this.webgl2 ? gl2.DEPTH_COMPONENT24 : gl.DEPTH_COMPONENT16
 		const depth = gl.createRenderbuffer()!
 		gl.bindRenderbuffer(gl.RENDERBUFFER, depth)
 		if (samples > 1) gl2.renderbufferStorageMultisample(gl2.RENDERBUFFER, samples, depth_format, w, h)
 		else gl.renderbufferStorage(gl.RENDERBUFFER, depth_format, w, h)
-		const t: SceneTarget = { w, h, hdr: float, float, samples, fb: gl.createFramebuffer()!, tex, depth, color: null, resolve_fb: null }
+		const t: SceneTarget = { w, h, hdr: float, float, samples, fb: gl.createFramebuffer()!, tex, depth, color: null, resolve_fb: null, bloom: [] }
 		gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb)
 		gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth)
 		let ok = true
@@ -1666,6 +1816,7 @@ class Gpu {
 	}
 
 	delete_scene_target(t: SceneTarget) {
+		this.free_bloom(t)
 		this.gl.deleteFramebuffer(t.fb)
 		this.gl.deleteTexture(t.tex)
 		this.gl.deleteRenderbuffer(t.depth)
@@ -2077,6 +2228,7 @@ function look_state(it: DrawItem, c: MeshRenderer3D): number {
 	h = mix(h, id_of(c.metal_rough_map.id))
 	h = mix(h, pack_color(c.emissive))
 	h = mix(h, c.rim * 4096)
+	h = mix(h, c.emissive_strength * 4096)
 	h = mix(h, c.metallic * 4096)
 	h = mix(h, c.roughness * 4096)
 	h = mix(h, c.normal_strength * 4096)
@@ -2105,7 +2257,7 @@ function same_look(p: DrawItem, q: DrawItem): boolean {
 	return (
 		a.pbr === b.pbr && a.unlit === b.unlit && a.double_sided === b.double_sided && a.receive_shadow === b.receive_shadow &&
 		a.rim === b.rim && a.metallic === b.metallic && a.roughness === b.roughness && a.normal_strength === b.normal_strength &&
-		pack_color(a.emissive) === pack_color(b.emissive) &&
+		pack_color(a.emissive) === pack_color(b.emissive) && a.emissive_strength === b.emissive_strength &&
 		a.uv_scale.x === b.uv_scale.x && a.uv_scale.y === b.uv_scale.y && a.uv_offset.x === b.uv_offset.x && a.uv_offset.y === b.uv_offset.y &&
 		a.pattern === b.pattern && a.texture.id === b.texture.id && a.normal_map.id === b.normal_map.id && a.metal_rough_map.id === b.metal_rough_map.id
 	)
@@ -2281,8 +2433,10 @@ export class Renderer3D {
 			this.flush_billboards()
 			if (target !== null) {
 				gpu.resolve_scene_target(target)
+				const glow = post !== null && this.render_bloom(post, target)
 				gl.bindFramebuffer(gl.FRAMEBUFFER, canvas_fb)
-				this.draw_post(post, target)
+				gl.viewport(0, 0, width, height)
+				this.draw_post(post, target, glow)
 			}
 		} finally {
 			gl.bindFramebuffer(gl.FRAMEBUFFER, canvas_fb)
@@ -2294,21 +2448,55 @@ export class Renderer3D {
 		}
 	}
 
+	// render_bloom blurs the bright part of the scene target into target.bloom[0] (render3d/bloom.v). It changes the
+	// bound framebuffer and the viewport.
+	render_bloom(post: PostProcess3D, target: SceneTarget): boolean {
+		const gpu = this.gpu!
+		if (post.bloom <= 0) {
+			gpu.free_bloom(target)
+			return false
+		}
+		if (!gpu.ensure_bloom(target)) return false
+		const gl = gpu.gl
+		gl.disable(gl.DEPTH_TEST)
+		const [from_light, to_light] = post.bloom_range(this.space, target.float)
+		const prog = gpu.bloom_prog!
+		const pass = (to: BloomLevel, src: { w: number; h: number; tex: WebGLTexture }, what: number, share: number) => {
+			gl.bindFramebuffer(gl.FRAMEBUFFER, to.fb)
+			gl.viewport(0, 0, to.w, to.h)
+			gl.useProgram(prog.prog)
+			gl.uniform4fv(prog.fs_params, [1 / src.w, 1 / src.h, what, share, from_light, to_light, 0, 0])
+			this.draw_bb_vertices(screen_quad, src.tex, what === bloom_up ? 'alpha' : 'opaque', Mat4.identity(), prog)
+		}
+		const levels = target.bloom
+		levels.forEach((l, i) => pass(l, i === 0 ? target : levels[i - 1], i === 0 ? bloom_bright : bloom_down, 0))
+		const spread = Math.min(0.95, Math.max(0, post.bloom_spread))
+		for (let i = levels.length - 2; i >= 0; i--) pass(levels[i], levels[i + 1], bloom_up, spread)
+		return true
+	}
+
 	// draw_post puts the picture on the canvas, graded when there is a PostProcess3D.
-	draw_post(post: PostProcess3D | null, target: SceneTarget) {
+	draw_post(post: PostProcess3D | null, target: SceneTarget, glow: boolean) {
 		const gpu = this.gpu!
 		const gl = gpu.gl
 		gl.disable(gl.DEPTH_TEST)
 		gl.depthMask(false)
-		const white = 0xffffffff
-		const verts = [-1, 1, 0, 0, 1, white, -1, -1, 0, 0, 0, white, 1, -1, 0, 1, 0, white, 1, 1, 0, 1, 1, white]
 		const prog = post !== null ? gpu.post_prog! : gpu.bb_prog!
 		if (post !== null) {
 			gl.useProgram(prog.prog)
-			gl.uniform4fv(prog.fs_params, post.post_uniforms(this.space))
+			gl.uniform4fv(prog.fs_params, post.post_uniforms(this.space, glow))
+			gl.activeTexture(gl.TEXTURE1)
+			gl.bindTexture(gl.TEXTURE_2D, glow ? target.bloom[0].tex : gpu.white)
+			gl.activeTexture(gl.TEXTURE0)
 		}
-		this.draw_bb_vertices(verts, target.tex, this.clear_to_fog ? 'opaque' : 'premultiplied', Mat4.identity(), prog)
-		gl.bindTexture(gl.TEXTURE_2D, gpu.white) // it must not stay bound: it is the target of the next frame
+		this.draw_bb_vertices(screen_quad, target.tex, this.clear_to_fog ? 'opaque' : 'premultiplied', Mat4.identity(), prog)
+		// they must not stay bound: they are the targets of the next frame
+		gl.bindTexture(gl.TEXTURE_2D, gpu.white)
+		if (glow) {
+			gl.activeTexture(gl.TEXTURE1)
+			gl.bindTexture(gl.TEXTURE_2D, gpu.white)
+			gl.activeTexture(gl.TEXTURE0)
+		}
 	}
 
 	// render_shadow_map renders the depth of the shadow casters as the sun sees them into the shadow map, before the
@@ -2683,7 +2871,7 @@ export class Renderer3D {
 	draw_mesh_renderer(c: MeshRenderer3D, world: Mat4, run: Run | null) {
 		const gpu = this.gpu!
 		const blend = blend_from(c.blend)
-		const em = this.rgb(c.emissive, 1)
+		const em = this.rgb(c.emissive, c.emissive_strength)
 		this.set_fs(fs_emissive, em[0], em[1], em[2], this.level(c.rim))
 		this.set_fs(fs_uv, c.uv_scale.x, c.uv_scale.y, c.uv_offset.x, c.uv_offset.y)
 		this.fs[fs_fog * 4 + 3] = c.unlit ? 1 : 0
