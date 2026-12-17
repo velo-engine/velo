@@ -42,7 +42,6 @@ mut:
 	cell_scratch    &CellScratch = &CellScratch{} // draw_tilemap's visible cells, reused every frame
 	overflow_warned bool
 	text_copies     TextCopies // draw_text_fx's copies of a line, reused every frame (see text_batch.c.v)
-	glyphs          GlyphAtlas // the glyphs of the text drawn so far (see text_batch.c.v)
 	// asset ID -> time.ticks() when it was unloaded: its GPU side is freed a little later (see release_unused)
 	unloaded_at        map[string]i64
 	last_release_check i64
@@ -561,17 +560,8 @@ struct GgMeasure {
 }
 
 fn (g GgMeasure) width(s string, size f32) f32 {
-	cfg := gg.TextCfg{
-		size:   int(size + 0.5)
-		family: g.family
-	}
-	$if macos {
-		if g.ctx.native_rendering {
-			g.ctx.set_text_cfg(cfg)
-			return g.ctx.text_width_f(s)
-		}
-	}
-	return measure_text(g.ctx, s, cfg)
+	g.ctx.set_text_cfg(size: int(size + 0.5), family: g.family)
+	return g.ctx.text_width_f(s)
 }
 
 // label_layout lays out a label's text (wrapped / shrunk), recomputing only when something it depends on changed.
@@ -655,7 +645,7 @@ fn (mut r Renderer) draw_rich_label(l &Label, m core.Affine2) {
 			}
 			r.draw_text_fx(l, p, text, cfg, k)
 			if pc.style.bold { // heavier: the same text again a pixel to the right
-				r.draw_text(p.x + 1, p.y, text, cfg)
+				r.ctx.draw_text(int(p.x) + 1, int(p.y), text, cfg)
 			}
 			w := measure.width(text, pc.size)
 			if pc.style.underline || pc.style.strike {
@@ -732,6 +722,23 @@ fn (mut r Renderer) draw_label(l &Label, m core.Affine2) {
 		}
 		r.draw_text_fx(l, m.apply(core.vec2(anchor.x, top + i * block.line_height)), line, cfg, k)
 	}
+}
+
+// draw_text_f draws text at a fractional position: gg.draw_text snaps to whole logical pixels (2 device
+// pixels on a retina screen), which makes offset copies (outline, shadow) look stair-stepped.
+fn (r &Renderer) draw_text_f(x f32, y f32, text string, cfg gg.TextCfg) {
+	$if macos {
+		if r.ctx.native_rendering {
+			r.ctx.draw_text(int(x + 0.5), int(y + 0.5), text, cfg)
+			return
+		}
+	}
+	if !r.ctx.font_inited {
+		return
+	}
+	r.ctx.set_text_cfg(cfg)
+	scale := if r.ctx.ft.scale == 0 { f32(1) } else { r.ctx.ft.scale }
+	r.ctx.ft.fons.draw_text(x * scale, y * scale, text)
 }
 
 // draw_text_fx draws one line with the label's outline and shadow under it (`k` = node scale, for offsets).
@@ -811,12 +818,13 @@ fn (mut r Renderer) draw_text_input(t &TextInput, m core.Affine2) {
 	p := m.apply(core.vec2(x0, mid))
 	empty := shown == ''
 	if !empty || t.placeholder != '' {
-		r.draw_text(p.x, p.y, if empty { t.placeholder } else { shown },
+		r.ctx.draw_text(int(p.x), int(p.y), if empty { t.placeholder } else { shown },
 			size:           int(f32(t.size) * k)
 			color:          to_gg(if empty { t.placeholder_color } else { t.color })
 			vertical_align: .middle
 			family:         family
 		)
+		r.draw_calls++
 	}
 	if t.caret_visible() {
 		cx := if empty { rc.x + t.padding } else { x0 + caret_x }

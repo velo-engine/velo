@@ -213,7 +213,7 @@ pub fn (mut a App) run() {
 		C.signal(C.SIGSEGV, C.SIG_DFL)
 	}
 	precise_timers(true) // Windows: 1 ms sleep granularity for gg's frame pacing (timer_windows.c.v)
-	android_gc_pause() // resumed in on_init, once sokol's render thread is registered
+	android_gc_pause() // resumed in on_init, once gg's font is pinned
 	a.ctx.run()
 	precise_timers(false)
 	// On Android ctx.run() returns at once (sokol's render thread drives the game from here on).
@@ -232,6 +232,7 @@ fn (mut a App) leave() {
 
 fn on_init(mut a App) {
 	android_gc_register_thread()
+	android_gc_pin_fonts(a.ctx)
 	android_gc_resume()
 	$if android {
 		C.velo_android_hide_nav_bar(sapp.android_get_native_activity())
@@ -331,7 +332,6 @@ fn on_frame(mut a App) {
 	if has_world {
 		a.end_with_world()
 	} else {
-		a.renderer.flush_text()
 		a.ctx.end()
 	}
 	a.profiler.end('draw')
