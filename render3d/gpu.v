@@ -149,7 +149,7 @@ fn (mut g Gpu) init() bool {
 		return false
 	}
 	g.shd_bb = make_shader(lang, billboard_vs(lang), billboard_fs(lang),
-		['position', 'uv', 'color'], 4, 0, 'velo3d-billboard', [ShaderImage{'tex_smp', 0}]) or {
+		['position', 'uv', 'color'], 4, 1, 'velo3d-billboard', [ShaderImage{'tex_smp', 0}]) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false

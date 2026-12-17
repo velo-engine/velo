@@ -54,6 +54,7 @@ pub mut:
 	instanced  int
 	// Background drawn by the 3D pass: clear to the fog color instead of the app's background.
 	clear_to_fog bool = true
+	space ColorSpace // of the view being drawn
 }
 
 enum ItemKind {
@@ -434,6 +435,7 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 		return
 	}
 	r.time = f32(scene.time)
+	r.space = r.color_space(env.linear_light)
 	mut cam := r.cam
 	if opts.camera == unsafe { nil } {
 		cam.compute(f32(width) / f32(height))
@@ -675,13 +677,13 @@ fn (mut r Renderer3D) setup_fs(env Environment3D, sun DirectionalLight3D, has_su
 		r.fs[i] = 0
 	}
 	d := sun.direction.normalized().neg()
-	r.set_fs(fs_sun_dir, [d.x, d.y, d.z, 0]!)
-	r.set_fs(fs_sun_color, color4(sun.color, if has_sun { sun.intensity } else { 0 }))
-	r.set_fs(fs_sky, color4(env.sky, env.ambient))
-	r.set_fs(fs_ground, color4(env.ground, env.ambient))
+	r.set_fs(fs_sun_dir, [d.x, d.y, d.z, f32(int(r.space))]!)
+	r.set_fs(fs_sun_color, r.rgba(sun.color, if has_sun { sun.intensity } else { 0 }))
+	r.set_fs(fs_sky, r.rgba(env.sky, env.ambient))
+	r.set_fs(fs_ground, r.rgba(env.ground, env.ambient))
 	eye := r.cam.eye
 	r.set_fs(fs_camera, [eye.x, eye.y, eye.z, env.fog_density]!)
-	fog := color4(env.fog_color, 1)
+	fog := r.rgba(env.fog_color, 1)
 	r.set_fs(fs_fog, [fog[0], fog[1], fog[2], 0]!)
 	if r.shadow_on {
 		r.set_fs(fs_shadow, r.shadow_params)
@@ -722,7 +724,7 @@ fn (mut r Renderer3D) set_points(it DrawItem) {
 		if i < it.lit_by {
 			l := r.lights.points[it.lights[i]]
 			r.set_fs(fs_points + i * 2, [l.pos.x, l.pos.y, l.pos.z, l.range]!)
-			r.set_fs(fs_points + i * 2 + 1, [l.r, l.g, l.b, 0]!)
+			r.set_fs(fs_points + i * 2 + 1, r.rgba(l.color, l.strength))
 		} else {
 			r.set_fs(fs_points + i * 2, [f32(0), 0, 0, 0]!) // range 0: no light
 		}
@@ -831,9 +833,9 @@ fn (mut r Renderer3D) primitive_mesh(c &MeshRenderer3D) ?GpuMesh {
 fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4, copies Copies) {
 	blend := blend_from(c.blend)
 	// copies bring their own color
-	tint := color4(if copies.count > 1 { core.white } else { c.color }, 1)
-	fs_em := color4(c.emissive, 1)
-	r.set_fs(fs_emissive, [fs_em[0], fs_em[1], fs_em[2], c.rim]!)
+	tint := r.rgba(if copies.count > 1 { core.white } else { c.color }, 1)
+	fs_em := r.rgba(c.emissive, 1)
+	r.set_fs(fs_emissive, [fs_em[0], fs_em[1], fs_em[2], r.level(c.rim)]!)
 	r.set_fs(fs_uv, [c.uv_scale.x, c.uv_scale.y, c.uv_offset.x, c.uv_offset.y]!)
 	r.fs[fs_fog * 4 + 3] = if c.unlit { f32(1) } else { f32(0) }
 	user_tex := r.texture_image(c.texture) or { r.gpu.pattern(c.pattern) }
@@ -851,7 +853,7 @@ fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4, 
 			has_mr := user_mr != none || mm.has_mr
 			r.set_material(c.pbr, me.metallic, me.roughness, has_nrm, has_mr, c.receive_shadow,
 				c.normal_strength)
-			mc := color4(me.color, 1)
+			mc := r.mesh_color(me)
 			r.set_fs(fs_tint, [tint[0] * mc[0], tint[1] * mc[1], tint[2] * mc[2], tint[3]]!)
 			r.draw_gpu_mesh(gm, img, Maps{nrm, mr}, world, blend, !c.double_sided, []core.Mat4{},
 				copies)
@@ -875,15 +877,16 @@ fn (mut r Renderer3D) draw_skinned(mut s SkinnedModel3D, world core.Mat4) {
 	}
 	m := s.data
 	gmo := r.gpu.model(m)
-	tint := color4(s.color, 1)
-	em := color4(s.emissive, 1)
-	r.set_fs(fs_emissive, [em[0] + s.flash, em[1] + s.flash, em[2] + s.flash, s.rim]!)
+	tint := r.rgba(s.color, 1)
+	em := r.rgba(s.emissive, 1)
+	flash := r.level(s.flash)
+	r.set_fs(fs_emissive, [em[0] + flash, em[1] + flash, em[2] + flash, r.level(s.rim)]!)
 	r.set_fs(fs_uv, [f32(1), 1, 0, 0]!)
 	for i, me in m.meshes {
 		gm, mm := gmo.meshes[i], gmo.maps[i]
 		r.set_material(s.pbr, me.metallic, me.roughness, mm.has_nrm, mm.has_mr, s.receive_shadow,
 			s.normal_strength)
-		mc := color4(me.color, 1)
+		mc := r.mesh_color(me)
 		r.set_fs(fs_tint, [tint[0] * mc[0], tint[1] * mc[1], tint[2] * mc[2], tint[3]]!)
 		r.draw_gpu_mesh(gm, mm.tex, Maps{mm.nrm, mm.mr}, world, .opaque, false, if gm.skinned {
 			s.skin
@@ -1122,6 +1125,11 @@ fn (mut r Renderer3D) draw_bb_vertices(verts []BVertex, img gfx.Image, blend Ble
 		ptr:  &mvp.m[0]
 		size: 64
 	})
+	fs := [f32(int(r.space)), 0, 0, 0]!
+	gfx.apply_uniforms(.fs, 0, &gfx.Range{
+		ptr:  unsafe { &fs[0] }
+		size: 16
+	})
 	gfx.draw(0, quads * 6, 1)
 	r.draw_calls++
 	r.triangles += quads * 2
@@ -1147,7 +1155,7 @@ fn (mut r Renderer3D) draw_terrain(mut t Terrain3D, world core.Mat4) {
 	atlas := r.gpu.versioned_texture('${key}:layers', t.layers_sig(), atlas_mip_levels, []u8{}, 0, 0, fn [t] () ([]u8, int, int) {
 		return t.layer_atlas(), 2 * terrain_cell, 2 * terrain_cell
 	})
-	tint := color4(t.tint, 1)
+	tint := r.rgba(t.tint, 1)
 	r.set_fs(fs_tint, tint)
 	r.set_fs(fs_emissive, [f32(0), 0, 0, 0]!)
 	r.set_fs(fs_uv, [f32(1), 1, 0, 0]!)
@@ -1187,7 +1195,7 @@ fn (mut r Renderer3D) draw_sky(toward_sun core.Vec3) {
 	radius := r.cam.far * 0.9
 	world := core.Mat4.trs(r.cam.eye, core.Quat.yaw(sky.rotation), core.vec3(radius, radius, radius))
 	k := if sky.brightness > 0 { sky.brightness } else { f32(1) }
-	r.set_fs(fs_tint, color4(sky.tint, k))
+	r.set_fs(fs_tint, r.rgba(sky.tint, k))
 	r.set_fs(fs_emissive, [f32(0), 0, 0, 0]!)
 	r.set_fs(fs_uv, [f32(1), 1, 0, 0]!)
 	r.set_fs(fs_material, [f32(0), 1, 0, 0]!)

@@ -203,7 +203,9 @@ pub mut:
 	flicker   f32 // 0..1: random flicker of the intensity (fire)
 }
 
-// Environment3D — ambient light (sky above, ground below) and distance fog.
+// Environment3D — ambient light (sky above, ground below) and distance fog. `linear_light` makes the whole 3D world
+// calculate with amounts of light instead of screen colors, as light adds up in reality (see doc/3d). The same
+// numbers then give a darker and foggier picture, so set the lights up anew.
 pub struct Environment3D {
 	core.Component
 pub mut:
@@ -212,6 +214,7 @@ pub mut:
 	ambient     f32        = 0.45
 	fog_color   core.Color = core.rgba(150, 170, 200, 255)
 	fog_density f32        = 0.015
+	linear_light bool
 }
 
 // ---------- Mesh renderer ----------

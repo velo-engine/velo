@@ -558,13 +558,15 @@ async function render3d_tests() {
 	const planes = r3.frustum_of(core.Mat4.perspective(60, 1, 0.1, 100)) // from the origin along -z
 	check('render3d: culling', r3.sphere_visible(planes, v(0, 0, -10), 1) && !r3.sphere_visible(planes, v(0, 0, 10), 1) && !r3.sphere_visible(planes, v(50, 0, -10), 1) && !r3.sphere_visible(planes, v(0, 0, -150), 1))
 	check('render3d: culling keeps what crosses the edge', r3.sphere_visible(planes, v(7, 0, -10), 2))
-	const light = (x: number, power: number, range = 5) => ({ index: x, pos: v(x, 0, 0), range, r: power, g: power, b: power, power })
+	const light = (x: number, power: number, range = 5) => ({ index: x, pos: v(x, 0, 0), range, color: core.white, strength: power, power })
 	const far = [light(100, 9), light(101, 9), light(102, 9), light(103, 9)]
 	const near = [light(1, 1), light(3, 1), light(2, 1)]
 	const xs = (ls: { pos: { x: number } }[]) => ls.map((l) => l.pos.x).join()
 	check('render3d: lights out of reach do not count', xs(r3.strongest_lights([...far, ...near], v(0, 0, 0), 0.5, true, v(0, 0, 20))) === '1,2,3')
 	check('render3d: the 4 strongest lights', xs(r3.strongest_lights([4, 1, 5, 2, 3].map((x) => light(x, 1, 10)), v(0, 0, 0), 0.5, true, v(0, 0, 20))) === '1,2,3,4')
 	check('render3d: the ground takes the lights near the eye', xs(r3.strongest_lights([...far, ...near].map((l) => ({ ...l, power: 1 })), v(0, 0, 0), 0, false, v(102, 0, 0))) === '102,101,103,100')
+	check('render3d: sRGB curve', r3.to_linear(0) === 0 && Math.abs(r3.to_linear(0.5) - 0.214) < 0.0005 && Math.abs(r3.to_linear(1) - 1) < 1e-6)
+	check('render3d: linear light is off by default', !new r3.Environment3D().linear_light)
 	// instancing: what may share a draw call
 	const item = (set: object, lights: unknown[] = [], kind = 'mesh') => ({ kind, comp: Object.assign(new r3.MeshRenderer3D(), set), lights }) as any
 	const counts = (items: any[], shapes = false) => r3.plan_runs(items, shapes).map((r) => `${r.first}+${r.count}@${r.start}`).join(' ')

@@ -23,6 +23,7 @@ export class MeshData {
 	indices: number[] = [] // three per triangle, counter-clockwise = front
 	texture = -1 // index into Model.textures for the base color, -1 = none
 	color: Color = core.white.clone() // material base color
+	linear_color = false // `color` is an amount of light (glTF), not a screen color
 	// PBR material: indices into Model.textures for the tangent-space normal map and the metallic-roughness map
 	// (glTF layout: green = roughness, blue = metallic), -1 = none, and the factors that scale them.
 	normal_texture = -1
@@ -1834,6 +1835,7 @@ class Gltf {
 		if (f.length >= 3) {
 			const c8 = (x: number) => Math.trunc(Math.min(Math.max(x, 0), 1) * 255)
 			md.color = rgba(c8(f[0]), c8(f[1]), c8(f[2]), c8(f.length >= 4 ? f[3] : 1))
+			md.linear_color = true
 		}
 		md.texture = this.texture_slot(jobj(pbr, 'baseColorTexture'), m, by_image)
 		md.normal_texture = this.texture_slot(jobj(mat, 'normalTexture'), m, by_image)

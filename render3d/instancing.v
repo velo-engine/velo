@@ -14,11 +14,11 @@ struct Instance {
 	tint [4]f32
 }
 
-fn instance_of(world core.Mat4, color core.Color) Instance {
+fn instance_of(world core.Mat4, tint [4]f32) Instance {
 	m := world.m
 	return Instance{
 		rows: [m[0], m[4], m[8], m[12], m[1], m[5], m[9], m[13], m[2], m[6], m[10], m[14]]!
-		tint: color4(color, 1)
+		tint: tint
 	}
 }
 
@@ -58,7 +58,7 @@ fn (mut r Renderer3D) plan_runs(items []DrawItem, shapes bool) {
 			for k in i .. i + n {
 				it := items[r.solid[k].index]
 				c := unsafe { &MeshRenderer3D(it.comp) }
-				r.instances << instance_of(it.world, c.color)
+				r.instances << instance_of(it.world, r.rgba(c.color, 1))
 			}
 		}
 		i += n

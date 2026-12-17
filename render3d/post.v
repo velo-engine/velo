@@ -28,21 +28,47 @@ pub mut:
 const post_grade = 0 // x exposure, y contrast, z saturation, w tone mapping (0 none, 1 soft, 2 aces)
 const post_tint = 1 // rgb, w = vignette strength
 const post_vignette = 2 // rgb, w = vignette radius
-const post_slots = 3
+const post_space = 3 // x: what C is (see ColorSpace)
+const post_slots = 4
 
 // the grading, shared by both languages (P = uniforms, C = the scene's color, premultiplied; UV = 0..1 on screen)
 const post_body = '
-		vec3 col = max(C.rgb, vec3(0.0)) * P[${post_grade}].x * P[${post_tint}].rgb;
-		if (P[${post_grade}].w > 1.5) {
-			// the ACES curve (Narkowicz) works on linear light; the engine lights in display space
-			vec3 x = pow(col, vec3(2.2));
-			x = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-			col = pow(x, vec3(1.0 / 2.2));
-		} else if (P[${post_grade}].w > 0.5) {
-			// straight up to 0.8, then bending toward 1
-			vec3 over = max(col - vec3(0.8), vec3(0.0));
-			col = min(col, vec3(0.8)) + 0.2 * (vec3(1.0) - exp(-over * 5.0));
+		float space = P[${post_space}].x;
+		bool light = space > 0.5;
+		vec3 col = max(C.rgb, vec3(0.0));
+		if (light && space < 1.5) {
+			col = to_linear(col); // no half floats here: the picture came encoded
 		}
+		col = col * P[${post_grade}].x * P[${post_tint}].rgb;
+		float cover = 1.0;
+		if (light && C.a > 0.001) {
+			// the curves need the color itself, not the part of it that covers the pixel
+			cover = min(C.a, 1.0);
+			col /= cover;
+		}
+		if (P[${post_grade}].w > 1.5) {
+			// the ACES curve (Narkowicz) works on amounts of light
+			vec3 x = col;
+			if (!light) {
+				x = pow(col, vec3(2.2));
+			}
+			x = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+			if (light) {
+				col = to_display(x);
+			} else {
+				col = pow(x, vec3(1.0 / 2.2));
+			}
+		} else {
+			if (light) {
+				col = to_display(col);
+			}
+			if (P[${post_grade}].w > 0.5) {
+				// straight up to 0.8, then bending toward 1
+				vec3 over = max(col - vec3(0.8), vec3(0.0));
+				col = min(col, vec3(0.8)) + 0.2 * (vec3(1.0) - exp(-over * 5.0));
+			}
+		}
+		col *= cover;
 		col = clamp(col, 0.0, 1.0);
 		float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
 		col = clamp(mix(vec3(luma), col, P[${post_grade}].z), 0.0, 1.0);
@@ -59,6 +85,7 @@ fn post_fs(lang Lang) string {
 		return '#include <metal_stdlib>
 using namespace metal;
 struct params { float4 p[${post_slots}]; };
+${msl_glue(color_funcs)}
 struct fs_in {
 	float2 uv [[user(locn0)]];
 	float4 color [[user(locn1)]];
@@ -78,6 +105,7 @@ uniform sampler2D tex_smp;
 in vec2 v_uv;
 in vec4 v_color;
 layout(location = 0) out vec4 frag_color;
+${color_funcs}
 void main() {
 	vec2 UV = v_uv;
 	vec4 C = texture(tex_smp, UV);
@@ -89,17 +117,17 @@ ${post_body.replace('P[',
 }
 
 // post_uniforms: the shader's numbers, kept inside the ranges it can handle.
-fn (p &PostProcess3D) post_uniforms() []f32 {
+fn (p &PostProcess3D) post_uniforms(space ColorSpace) []f32 {
 	mode := match p.tonemap {
 		'aces' { f32(2) }
 		'none' { f32(0) }
 		else { f32(1) }
 	}
-	t := color4(p.tint, 1)
+	t := light4(p.tint, 1, space != .display)
 	v := color4(p.vignette_color, 1)
 	return [at_least(p.exposure, 0), at_least(p.contrast, 0.01), at_least(p.saturation, 0), mode,
 		t[0], t[1], t[2], between(p.vignette, 0, 1), v[0], v[1], v[2],
-		between(p.vignette_radius, 0, 0.99)]
+		between(p.vignette_radius, 0, 0.99), f32(int(space)), 0, 0, 0]
 }
 
 fn at_least(v f32, lo f32) f32 {
@@ -305,7 +333,7 @@ fn (mut r Renderer3D) draw_post(width int, height int) {
 		ptr:  &mvp.m[0]
 		size: 64
 	})
-	fs := r.post.post_uniforms()
+	fs := r.post.post_uniforms(r.space)
 	gfx.apply_uniforms(.fs, 0, &gfx.Range{
 		ptr:  fs.data
 		size: uint(fs.len * 4)

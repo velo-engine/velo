@@ -25,7 +25,7 @@ const vs_inst_slots = 4 // only the view-projection
 const vs_skinned_slots = 8 + 3 * max_bones
 
 // fragment shader uniforms (vec4 slots)
-const fs_sun_dir = 0 // xyz: toward the sun
+const fs_sun_dir = 0 // xyz: toward the sun, w = the color space (see ColorSpace)
 const fs_sun_color = 1 // rgb * intensity
 const fs_sky = 2 // ambient from above
 const fs_ground = 3 // ambient from below
@@ -245,7 +245,19 @@ ${set_tint}
 }
 
 // the shading functions, shared by both languages
-const light_funcs = '
+// color_funcs: the sRGB curve, between the colors of textures and screens and amounts of light.
+const color_funcs = '
+vec3 to_linear(vec3 c) {
+	return mix(c / 12.92, pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+vec3 to_display(vec3 c) {
+	vec3 x = clamp(c, vec3(0.0), vec3(60000.0)); // an infinite highlight would come out as NaN
+	return mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
+}
+'
+
+const light_funcs = color_funcs + '
 vec3 pbr_brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec3 f0, vec3 radiance) {
 	float ndl = max(dot(n, l), 0.0);
 	float ndv = max(dot(n, v), 0.0001);
@@ -291,6 +303,10 @@ const light_body = '
 			if (sw.b > 0.004) { tx += TEX_NG(lf + vec2(0.0, 0.5), gx, gy) * sw.b; }
 			if (sw.a > 0.004) { tx += TEX_NG(lf + vec2(0.5, 0.5), gx, gy) * sw.a; }
 			tx.a = 1.0;
+		}
+		float space = P[${fs_sun_dir}].w;
+		if (space > 0.5) {
+			tx = vec4(to_linear(tx.rgb), tx.a);
 		}
 		vec4 base = tx * P[${fs_tint}] * INST_TINT;
 		vec3 col;
@@ -390,6 +406,10 @@ const light_body = '
 				} else {
 					diff = 0.46;
 				}
+				if (space > 0.5) {
+					// the bands are shades as the eye sees them
+					diff = to_linear(vec3(diff)).x;
+				}
 				vec3 light = amb * 0.72 + P[${fs_sun_color}].rgb * (diff * sh);
 				for (int i = 0; i < ${max_point_lights}; i++) {
 					vec4 lp = P[${fs_points} + i * 2];
@@ -405,6 +425,9 @@ const light_body = '
 						} else {
 							point_diff = 0.0;
 						}
+						if (space > 0.5) {
+							point_diff = to_linear(vec3(point_diff)).x;
+						}
 						light += P[${fs_points} + i * 2 + 1].rgb * point_diff;
 					}
 				}
@@ -413,6 +436,9 @@ const light_body = '
 			float dist = length(P[${fs_camera}].xyz - W);
 			float fog = 1.0 - exp(-P[${fs_camera}].w * dist);
 			col = mix(col, P[${fs_fog}].rgb, clamp(fog, 0.0, 1.0));
+		}
+		if (space > 0.5 && space < 1.5) {
+			col = to_display(col);
 		}
 '
 
@@ -545,26 +571,39 @@ void main() {
 '
 }
 
+// billboard_fs: colors as painted; fs_params[0].x = the color space (see ColorSpace).
 fn billboard_fs(lang Lang) string {
 	if lang == .msl {
 		return '#include <metal_stdlib>
 using namespace metal;
+struct params { float4 p[1]; };
+${msl_glue(color_funcs)}
 struct fs_in {
 	float2 uv [[user(locn0)]];
 	float4 color [[user(locn1)]];
 };
-fragment float4 main0(fs_in in [[stage_in]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
-	return tex.sample(smp, in.uv) * in.color;
+fragment float4 main0(fs_in in [[stage_in]], constant params& u [[buffer(0)]], texture2d<float> tex [[texture(0)]], sampler smp [[sampler(0)]]) {
+	float4 c = tex.sample(smp, in.uv) * in.color;
+	if (u.p[0].x > 1.5) {
+		c = float4(to_linear(c.rgb), c.a);
+	}
+	return c;
 }
 '
 	}
 	return glsl_header(lang) +
-		'uniform sampler2D tex_smp;
+		'uniform vec4 fs_params[1];
+uniform sampler2D tex_smp;
 in vec2 v_uv;
 in vec4 v_color;
 layout(location = 0) out vec4 frag_color;
+${color_funcs}
 void main() {
-	frag_color = texture(tex_smp, v_uv) * v_color;
+	vec4 c = texture(tex_smp, v_uv) * v_color;
+	if (fs_params[0].x > 1.5) {
+		c = vec4(to_linear(c.rgb), c.a);
+	}
+	frag_color = c;
 }
 '
 }

@@ -188,12 +188,14 @@ export class Environment3D extends core.Component {
 		{ name: 'ambient', type: 'f32' },
 		{ name: 'fog_color', type: 'Color' },
 		{ name: 'fog_density', type: 'f32' },
+		{ name: 'linear_light', type: 'bool' },
 	]
 	sky = rgba(150, 170, 210, 255)
 	ground = rgba(80, 70, 60, 255)
 	ambient = 0.45
 	fog_color = rgba(150, 170, 200, 255)
 	fog_density = 0.015
+	linear_light = false // calculate with amounts of light instead of screen colors
 }
 
 // ---------- Mesh renderer ----------
@@ -894,6 +896,37 @@ const mat_receive = 8
 
 const glsl_header = '#version 300 es\nprecision highp float;\nprecision highp int;\n'
 
+// ColorSpace (render3d/colorspace.v) — what numbers the shaders calculate light with and write. Colors and textures
+// are always given as the screen shows them.
+const space_display = 0 // with the numbers of the colors themselves
+const space_encode = 1 // with amounts of light, turned into screen colors at the end of each shader
+const space_linear = 2 // with amounts of light, kept as they are: into a half-float picture that the post shader encodes
+
+// color_funcs: the sRGB curve, between the colors of textures and screens and amounts of light.
+const color_funcs = `
+vec3 to_linear(vec3 c) {
+	return mix(c / 12.92, pow((max(c, vec3(0.0)) + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+}
+
+vec3 to_display(vec3 c) {
+	vec3 x = clamp(c, vec3(0.0), vec3(60000.0)); // an infinite highlight would come out as NaN
+	return mix(x * 12.92, 1.055 * pow(x, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), x));
+}
+`
+
+// to_linear: the amount of light (0..1) of a color channel (0..1), by the sRGB curve.
+export function to_linear(v: number): number {
+	return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)
+}
+
+const linear_table = Float32Array.from({ length: 256 }, (_, i) => to_linear(i / 255))
+
+// light3: a color times `k` for the shaders, as amounts of light when `linear`.
+function light3(c: Color, k: number, linear: boolean): [number, number, number] {
+	if (linear) return [linear_table[c.r] * k, linear_table[c.g] * k, linear_table[c.b] * k]
+	return [(c.r / 255) * k, (c.g / 255) * k, (c.b / 255) * k]
+}
+
 // MeshKind — where the mesh vertex shader finds the model matrix: in the uniforms (plain, skinned), or in the
 // instance buffer together with the tint (instanced: many copies in one call, render3d/instancing.v).
 type MeshKind = 'plain' | 'skinned' | 'instanced'
@@ -964,7 +997,7 @@ ${model}
 }
 
 // the shading functions. Material flags are tested with float math (GLSL ES 1.0 has no integer bit operations).
-const light_funcs = `
+const light_funcs = color_funcs + `
 bool has_flag(float flags, float bit) {
 	return mod(floor((flags + 0.5) / bit), 2.0) > 0.5;
 }
@@ -990,6 +1023,10 @@ vec3 pbr_brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec
 // the lighting, as in render3d/shaders.v (P = fs params array, T = sampled texel, W = world position, N = normal,
 // UV = texture coordinates; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
 const light_body = `
+	float space = P[${fs_sun_dir}].w;
+	if (space > 0.5) {
+		T = vec4(to_linear(T.rgb), T.a);
+	}
 	vec4 base = T * P[${fs_tint}] * INST_TINT;
 	vec3 col;
 	if (P[${fs_fog}].w > 0.5) {
@@ -1077,6 +1114,7 @@ const light_body = `
 			} else {
 				diff = 0.46;
 			}
+			if (space > 0.5) diff = to_linear(vec3(diff)).x; // the bands are shades as the eye sees them
 			vec3 light = amb * 0.72 + P[${fs_sun_color}].rgb * (diff * sh);
 			for (int i = 0; i < ${max_point_lights}; i++) {
 				vec4 lp = P[${fs_points} + i * 2];
@@ -1092,6 +1130,7 @@ const light_body = `
 					} else {
 						point_diff = 0.0;
 					}
+					if (space > 0.5) point_diff = to_linear(vec3(point_diff)).x;
 					light += P[${fs_points} + i * 2 + 1].rgb * point_diff;
 				}
 			}
@@ -1101,6 +1140,7 @@ const light_body = `
 		float fog = 1.0 - exp(-P[${fs_camera}].w * dist);
 		col = mix(col, P[${fs_fog}].rgb, clamp(fog, 0.0, 1.0));
 	}
+	if (space > 0.5 && space < 1.5) col = to_display(col);
 `
 
 function mesh_fs(inst: boolean): string {
@@ -1163,12 +1203,16 @@ void main() {
 
 const billboard_fs =
 	glsl_header +
-	`uniform sampler2D tex_smp;
+	`uniform vec4 fs_params[1];
+uniform sampler2D tex_smp;
 in vec2 v_uv;
 in vec4 v_color;
 layout(location = 0) out vec4 frag_color;
+${color_funcs}
 void main() {
-	frag_color = texture(tex_smp, v_uv) * v_color;
+	vec4 c = texture(tex_smp, v_uv) * v_color;
+	if (fs_params[0].x > 1.5) c = vec4(to_linear(c.rgb), c.a);
+	frag_color = c;
 }
 `
 
@@ -1176,7 +1220,8 @@ void main() {
 const post_grade = 0 // x exposure, y contrast, z saturation, w tone mapping (0 none, 1 soft, 2 aces)
 const post_tint = 1 // rgb, w = vignette strength
 const post_vignette = 2 // rgb, w = vignette radius
-const post_slots = 3
+const post_space = 3 // x: what C is (see ColorSpace)
+const post_slots = 4
 
 const post_fs =
 	glsl_header +
@@ -1185,20 +1230,46 @@ uniform sampler2D tex_smp;
 in vec2 v_uv;
 in vec4 v_color;
 layout(location = 0) out vec4 frag_color;
+${color_funcs}
 void main() {
 	vec2 UV = v_uv;
 	vec4 C = texture(tex_smp, UV);
-	vec3 col = max(C.rgb, vec3(0.0)) * fs_params[${post_grade}].x * fs_params[${post_tint}].rgb;
-	if (fs_params[${post_grade}].w > 1.5) {
-		// the ACES curve (Narkowicz) works on linear light; the engine lights in display space
-		vec3 x = pow(col, vec3(2.2));
-		x = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
-		col = pow(x, vec3(1.0 / 2.2));
-	} else if (fs_params[${post_grade}].w > 0.5) {
-		// straight up to 0.8, then bending toward 1
-		vec3 over = max(col - vec3(0.8), vec3(0.0));
-		col = min(col, vec3(0.8)) + 0.2 * (vec3(1.0) - exp(-over * 5.0));
+	float space = fs_params[${post_space}].x;
+	bool light = space > 0.5;
+	vec3 col = max(C.rgb, vec3(0.0));
+	if (light && space < 1.5) {
+		col = to_linear(col); // no half floats here: the picture came encoded
 	}
+	col = col * fs_params[${post_grade}].x * fs_params[${post_tint}].rgb;
+	float cover = 1.0;
+	if (light && C.a > 0.001) {
+		// the curves need the color itself, not the part of it that covers the pixel
+		cover = min(C.a, 1.0);
+		col /= cover;
+	}
+	if (fs_params[${post_grade}].w > 1.5) {
+		// the ACES curve (Narkowicz) works on amounts of light
+		vec3 x = col;
+		if (!light) {
+			x = pow(col, vec3(2.2));
+		}
+		x = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+		if (light) {
+			col = to_display(x);
+		} else {
+			col = pow(x, vec3(1.0 / 2.2));
+		}
+	} else {
+		if (light) {
+			col = to_display(col);
+		}
+		if (fs_params[${post_grade}].w > 0.5) {
+			// straight up to 0.8, then bending toward 1
+			vec3 over = max(col - vec3(0.8), vec3(0.0));
+			col = min(col, vec3(0.8)) + 0.2 * (vec3(1.0) - exp(-over * 5.0));
+		}
+	}
+	col *= cover;
 	col = clamp(col, 0.0, 1.0);
 	float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
 	col = clamp(mix(vec3(luma), col, fs_params[${post_grade}].z), 0.0, 1.0);
@@ -1254,15 +1325,16 @@ export class PostProcess3D extends core.Component {
 	vignette_radius = 0.45
 	vignette_color = rgba(0, 0, 0, 255)
 
-	post_uniforms(): Float32Array {
+	post_uniforms(space: number): Float32Array {
 		const mode = this.tonemap === 'aces' ? 2 : this.tonemap === 'none' ? 0 : 1
-		const t = this.tint
+		const t = light3(this.tint, 1, space !== space_display)
 		const v = this.vignette_color
 		const between = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x))
 		return new Float32Array([
 			Math.max(0, this.exposure), Math.max(0.01, this.contrast), Math.max(0, this.saturation), mode,
-			t.r / 255, t.g / 255, t.b / 255, between(this.vignette, 0, 1),
+			t[0], t[1], t[2], between(this.vignette, 0, 1),
 			v.r / 255, v.g / 255, v.b / 255, between(this.vignette_radius, 0, 0.99),
+			space, 0, 0, 0,
 		])
 	}
 }
@@ -1310,6 +1382,7 @@ interface SceneTarget {
 	w: number
 	h: number
 	hdr: boolean // half floats were asked for
+	float: boolean // and the browser has them
 	samples: number // as asked for
 	fb: WebGLFramebuffer // drawn into
 	tex: WebGLTexture // the finished picture
@@ -1556,7 +1629,7 @@ class Gpu {
 		gl.bindRenderbuffer(gl.RENDERBUFFER, depth)
 		if (samples > 1) gl2.renderbufferStorageMultisample(gl2.RENDERBUFFER, samples, depth_format, w, h)
 		else gl.renderbufferStorage(gl.RENDERBUFFER, depth_format, w, h)
-		const t: SceneTarget = { w, h, hdr: float, samples, fb: gl.createFramebuffer()!, tex, depth, color: null, resolve_fb: null }
+		const t: SceneTarget = { w, h, hdr: float, float, samples, fb: gl.createFramebuffer()!, tex, depth, color: null, resolve_fb: null }
 		gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb)
 		gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth)
 		let ok = true
@@ -1904,17 +1977,15 @@ export interface LightPoint {
 	index: number // in the scene
 	pos: Vec3
 	range: number
-	r: number // color * intensity, with this frame's flicker
-	g: number
-	b: number
+	color: Color
+	strength: number // the intensity with this frame's flicker
 	power: number // brightness without the flicker, so flickering lights do not change places in the ranking
 }
 
 function light_point(index: number, c: PointLight3D, pos: Vec3): LightPoint {
 	const f = c.flicker > 0 ? 1 - c.flicker * Math.random() * 0.5 : 1
-	const k = (c.intensity * f) / 255
 	const power = (Math.max(c.color.r, c.color.g, c.color.b) / 255) * c.intensity
-	return { index, pos, range: c.range, r: c.color.r * k, g: c.color.g * k, b: c.color.b * k, power }
+	return { index, pos, range: c.range, color: c.color, strength: c.intensity * f, power }
 }
 
 // strongest_lights picks the (at most max_point_lights) lights that matter most to an item, brightest first. Lights
@@ -2090,6 +2161,7 @@ export class Renderer3D {
 	// Samples per pixel of the 3D world (App's `msaa`; 1 = no anti-aliasing). WebGL 2 only.
 	msaa = 4
 	lights: LightPoint[] = []
+	space = space_display // of the view being drawn (see ColorSpace)
 	// Opaque meshes that differ only in place and color are drawn together. `instanced` counts the meshes drawn that
 	// way in the main pass, each as one of many in a draw call.
 	instancing = true
@@ -2155,6 +2227,8 @@ export class Renderer3D {
 		const samples = gpu.webgl2 ? Math.max(1, Math.min(this.msaa, globalThis.devicePixelRatio >= 2 ? 2 : 16)) : 1
 		if (post === null && samples === 1) gpu.free_scene_target()
 		const target = post !== null || samples > 1 ? gpu.ensure_scene_target(width, height, post !== null, samples) : null
+		// 8 bits are too few for dark amounts of light, so only half floats take them
+		this.space = !fr.env.linear_light ? space_display : post !== null && target !== null && target.float ? space_linear : space_encode
 		const canvas_fb = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
 		if (target !== null) {
 			const prev_clear = gl.getParameter(gl.COLOR_CLEAR_VALUE) as Float32Array
@@ -2231,7 +2305,7 @@ export class Renderer3D {
 		const prog = post !== null ? gpu.post_prog! : gpu.bb_prog!
 		if (post !== null) {
 			gl.useProgram(prog.prog)
-			gl.uniform4fv(prog.fs_params, post.post_uniforms())
+			gl.uniform4fv(prog.fs_params, post.post_uniforms(this.space))
 		}
 		this.draw_bb_vertices(verts, target.tex, this.clear_to_fog ? 'opaque' : 'premultiplied', Mat4.identity(), prog)
 		gl.bindTexture(gl.TEXTURE_2D, gpu.white) // it must not stay bound: it is the target of the next frame
@@ -2397,11 +2471,12 @@ export class Renderer3D {
 			for (let i = r.first; i < r.first + r.count; i++) {
 				const m = items[i].world.m
 				for (let row = 0; row < 3; row++) for (let c = 0; c < 4; c++) d[o++] = m[c * 4 + row]
-				const tint = (items[i].comp as MeshRenderer3D).color
-				d[o++] = tint.r / 255
-				d[o++] = tint.g / 255
-				d[o++] = tint.b / 255
-				d[o++] = tint.a / 255
+				const color = (items[i].comp as MeshRenderer3D).color
+				const tint = this.rgb(color, 1)
+				d[o++] = tint[0]
+				d[o++] = tint[1]
+				d[o++] = tint[2]
+				d[o++] = color.a / 255
 			}
 		}
 		const gl = gpu.gl
@@ -2485,20 +2560,38 @@ export class Renderer3D {
 	}
 
 	set_fs_color(slot: number, c: Color, k: number) {
-		this.set_fs(slot, (c.r / 255) * k, (c.g / 255) * k, (c.b / 255) * k, c.a / 255)
+		const v = this.rgb(c, k)
+		this.set_fs(slot, v[0], v[1], v[2], c.a / 255)
+	}
+
+	// rgb: a color times `k` in the space the world is drawn in.
+	rgb(c: Color, k: number): [number, number, number] {
+		return light3(c, k, this.space !== space_display)
+	}
+
+	// level: a shade of gray (0..1 and up) in the space the world is drawn in.
+	level(v: number): number {
+		return this.space === space_display ? v : to_linear(v)
+	}
+
+	// set_tint: the base color of a model's mesh. glTF files give theirs as an amount of light already.
+	set_tint(tint: Color, me: model3d.MeshData) {
+		const t = this.rgb(tint, 1)
+		const m = light3(me.color, 1, this.space !== space_display && !me.linear_color)
+		this.set_fs(fs_tint, t[0] * m[0], t[1] * m[1], t[2] * m[2], tint.a / 255)
 	}
 
 	setup_fs(env: Environment3D, sun: DirectionalLight3D, has_sun: boolean) {
 		this.fs.fill(0)
 		const d = sun.direction.normalized().neg()
-		this.set_fs(fs_sun_dir, d.x, d.y, d.z, 0)
+		this.set_fs(fs_sun_dir, d.x, d.y, d.z, this.space)
 		this.set_fs_color(fs_sun_color, sun.color, has_sun ? sun.intensity : 0)
 		this.set_fs_color(fs_sky, env.sky, env.ambient)
 		this.set_fs_color(fs_ground, env.ground, env.ambient)
 		const eye = this.cam!.eye
 		this.set_fs(fs_camera, eye.x, eye.y, eye.z, env.fog_density)
-		const fog = env.fog_color
-		this.set_fs(fs_fog, fog.r / 255, fog.g / 255, fog.b / 255, 0)
+		this.set_fs_color(fs_fog, env.fog_color, 1)
+		this.fs[fs_fog * 4 + 3] = 0
 		if (this.shadow_on) {
 			const sp = this.shadow_params
 			this.set_fs(fs_shadow, sp[0], sp[1], sp[2], sp[3])
@@ -2520,7 +2613,7 @@ export class Renderer3D {
 			const l = it.lights[i]
 			if (l !== undefined) {
 				this.set_fs(fs_points + i * 2, l.pos.x, l.pos.y, l.pos.z, l.range)
-				this.set_fs(fs_points + i * 2 + 1, l.r, l.g, l.b, 0)
+				this.set_fs_color(fs_points + i * 2 + 1, l.color, l.strength)
 			} else {
 				this.set_fs(fs_points + i * 2, 0, 0, 0, 0) // range 0: no light
 			}
@@ -2590,8 +2683,8 @@ export class Renderer3D {
 	draw_mesh_renderer(c: MeshRenderer3D, world: Mat4, run: Run | null) {
 		const gpu = this.gpu!
 		const blend = blend_from(c.blend)
-		const ck = 1 / 255
-		this.set_fs(fs_emissive, c.emissive.r * ck, c.emissive.g * ck, c.emissive.b * ck, c.rim)
+		const em = this.rgb(c.emissive, 1)
+		this.set_fs(fs_emissive, em[0], em[1], em[2], this.level(c.rim))
 		this.set_fs(fs_uv, c.uv_scale.x, c.uv_scale.y, c.uv_offset.x, c.uv_offset.y)
 		this.fs[fs_fog * 4 + 3] = c.unlit ? 1 : 0
 		const user_tex = this.texture_image(c.texture) ?? gpu.pattern(c.pattern)
@@ -2611,8 +2704,7 @@ export class Renderer3D {
 				const nrm = user_nrm ?? model_nrm
 				const mr = user_mr ?? model_mr
 				this.set_material(c.pbr, me.metallic, me.roughness, nrm !== null, mr !== null, c.receive_shadow, c.normal_strength)
-				const mc = me.color
-				this.set_fs(fs_tint, (tint.r / 255) * (mc.r / 255), (tint.g / 255) * (mc.g / 255), (tint.b / 255) * (mc.b / 255), tint.a / 255)
+				this.set_tint(tint, me)
 				this.draw_gpu_mesh(gm, img, nrm, mr, world, blend, !c.double_sided, null, run)
 			}
 		} else {
@@ -2631,9 +2723,9 @@ export class Renderer3D {
 		const gpu = this.gpu!
 		const m = s.data
 		const key = model_key(m)
-		const ck = 1 / 255
-		const em = s.emissive
-		this.set_fs(fs_emissive, em.r * ck + s.flash, em.g * ck + s.flash, em.b * ck + s.flash, s.rim)
+		const em = this.rgb(s.emissive, 1)
+		const flash = this.level(s.flash)
+		this.set_fs(fs_emissive, em[0] + flash, em[1] + flash, em[2] + flash, this.level(s.rim))
 		this.set_fs(fs_uv, 1, 1, 0, 0)
 		const tint = s.color
 		for (let i = 0; i < m.meshes.length; i++) {
@@ -2644,8 +2736,7 @@ export class Renderer3D {
 			const nrm = this.model_texture(m, key, me.normal_texture)
 			const mr = this.model_texture(m, key, me.mr_texture)
 			this.set_material(s.pbr, me.metallic, me.roughness, nrm !== null, mr !== null, s.receive_shadow, s.normal_strength)
-			const mc = me.color
-			this.set_fs(fs_tint, (tint.r / 255) * (mc.r / 255), (tint.g / 255) * (mc.g / 255), (tint.b / 255) * (mc.b / 255), tint.a / 255)
+			this.set_tint(tint, me)
 			this.draw_gpu_mesh(gm, img, nrm, mr, world, 'opaque', false, gm.skinned ? s.skin : null)
 		}
 	}
@@ -2854,6 +2945,7 @@ export class Renderer3D {
 		}
 		const p = prog ?? gpu.bb_prog!
 		gl.useProgram(p.prog)
+		if (p === gpu.bb_prog) gl.uniform4f(p.fs_params, this.space, 0, 0, 0)
 		if (blend === 'premultiplied') {
 			gl.enable(gl.BLEND)
 			gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)

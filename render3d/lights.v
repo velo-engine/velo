@@ -6,25 +6,22 @@ import velo.core
 // LightPoint — a PointLight3D as the renderer uses it this frame.
 pub struct LightPoint {
 pub:
-	pos   core.Vec3
-	range f32
-	r     f32 // color * intensity, with this frame's flicker
-	g     f32
-	b     f32
-	power f32 // brightness without the flicker, so flickering lights do not change places in the ranking
+	pos      core.Vec3
+	range    f32
+	color    core.Color
+	strength f32 // the intensity with this frame's flicker
+	power    f32 // brightness without the flicker, so flickering lights do not change places in the ranking
 }
 
 fn (c &PointLight3D) light_point(pos core.Vec3) LightPoint {
 	f := if c.flicker > 0 { 1 - c.flicker * rand.f32() * 0.5 } else { f32(1) }
-	k := c.intensity * f / 255
 	top := if c.color.r > c.color.g { c.color.r } else { c.color.g }
 	return LightPoint{
-		pos:   pos
-		range: c.range
-		r:     f32(c.color.r) * k
-		g:     f32(c.color.g) * k
-		b:     f32(c.color.b) * k
-		power: f32(if top > c.color.b { top } else { c.color.b }) / 255 * c.intensity
+		pos:      pos
+		range:    c.range
+		color:    c.color
+		strength: c.intensity * f
+		power:    f32(if top > c.color.b { top } else { c.color.b }) / 255 * c.intensity
 	}
 }
 

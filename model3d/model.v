@@ -17,8 +17,9 @@ pub mut:
 	weights []f32
 	indices []u32 // three per triangle, counter-clockwise = front
 	// Index into Model.textures for the base color, -1 = none.
-	texture int        = -1
-	color   core.Color = core.white // material base color
+	texture      int        = -1
+	color        core.Color = core.white // material base color
+	linear_color bool // `color` is an amount of light (glTF), not a screen color
 	// PBR material: Index into Model.textures for the tangent-space normal map and the metallic-roughness map
 	// (glTF layout: green = roughness, blue = metallic), -1 = none, and the factors that scale them.
 	normal_texture int = -1

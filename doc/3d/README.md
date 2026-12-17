@@ -54,7 +54,7 @@ node Main {
 | `Camera3D` | The view: `fov`, `near`, `far`, `target` (a node to look at). `world_to_screen` and `screen_ray` support HUD markers and picking. |
 | `DirectionalLight3D` | The sun: `direction`, `color`, `intensity`. `shadows = true` turns on real-time shadow maps (`shadow_distance`, `shadow_strength`, `shadow_bias`, `shadow_resolution`). |
 | `PointLight3D` | Light from the node, fading out at `range`. `flicker` for fire. A scene can have any number; each mesh is lit by the 4 that matter most to it (see [Point lights](#point-lights)). |
-| `Environment3D` | Sky and ground ambient light, and distance fog. The background is a sky gradient in the fog color. |
+| `Environment3D` | Sky and ground ambient light, distance fog, and `linear_light` (see below). The background is a sky gradient in the fog color. |
 | `MeshRenderer3D` | A built-in shape (`cube`, `sphere`, `cylinder`, `cone`, `capsule`, `plane`, `torus`, `ring`, `disc`, `grid`) or a model. Fields: `texture` or a built-in `pattern`, `color`, `emissive`, `rim`, `blend` (`opaque`, `alpha`, `additive`), `unlit`, `uv_scale`, `uv_scroll`, `shadow` (blob), `cast_shadow`, `receive_shadow`, and the material fields `pbr`, `metallic`, `roughness`, `normal_map`, `metal_rough_map`, `normal_strength`. |
 | `SkinnedModel3D` | An animated model. Fields: `clip`, `speed`, `looping`, `in_place` (drops the clip's root motion), `fade` (cross-fade on `play(name)`), `color`, `emissive`, `rim`, `cast_shadow`, `receive_shadow`, `pbr`, `normal_strength`. Methods: `hit_flash()`, `bone_world(name)`. |
 | `BoneAttach3D` | Keeps a child node at a bone (weapons, hand effects) |
@@ -84,6 +84,23 @@ Keep characters on the ground with `terrain.height_at(x, z)`. Paint roads at sta
 MeshRenderer3D { mesh = "sphere"  color = [230, 190, 90]  pbr = true  metallic = 1  roughness = 0.3 }
 MeshRenderer3D { mesh = "cube"  pbr = true  normal_map = @asset("d3a10020")  uv_scale = [3, 1.5] }
 ```
+
+## Linear light
+
+`Environment3D { linear_light = true }` makes the 3D world add up light as it does in reality, instead of adding screen colors. Overlapping lights burn out to white much later, colors keep their hue in bright light, and PBR materials and the `aces` tone mapping work on the numbers they were made for. It is off by default, and a scene without it looks as before.
+
+Colors and textures are still given as they look on the screen. The same light numbers give a darker and foggier picture, so set the lights up anew. A good start is:
+
+| | Change |
+|---|---|
+| `DirectionalLight3D.intensity`, `PointLight3D.intensity` | about 1.8 times |
+| `Environment3D.ambient` | about 1.4 times |
+| `Environment3D.fog_density` | about half |
+
+- The bands of the cel look keep their shades. `rim` is weaker on bright colors.
+- Unlit meshes, the sky, particles and trails keep their colors.
+- With a `PostProcess3D`, transparent things are blended in linear light too, so particles and glass look a little different. `exposure` then scales light: 2 is one stop brighter.
+- Without a `PostProcess3D`, or where the GPU has no half-float targets (WebGL 1), blending stays in screen colors.
 
 ## Many copies of a mesh
 

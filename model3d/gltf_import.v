@@ -594,6 +594,7 @@ fn (g &Gltf) apply_material(mi int, dir string, mut m Model, mut tx GTextures, m
 		a := if f.len >= 4 { f[3] } else { 1.0 }
 		md.color = core.rgba(u8(math.clamp(f[0], 0, 1) * 255), u8(math.clamp(f[1], 0, 1) * 255),
 			u8(math.clamp(f[2], 0, 1) * 255), u8(math.clamp(a, 0, 1) * 255))
+		md.linear_color = true
 	}
 	md.texture = g.texture_slot(jobj(pbr, 'baseColorTexture'), dir, mut m, mut tx)
 	md.normal_texture = g.texture_slot(jobj(mat, 'normalTexture'), dir, mut m, mut tx)
