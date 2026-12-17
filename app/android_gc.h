@@ -74,38 +74,10 @@ static inline void velo_android_gc_release_ui_thread(void) {
 	}
 #endif
 }
-
-// On Android, V's fontstash module allocates with plain malloc (`$if gcboehm ? && !android` in
-// vlib/fontstash/fontstash.c.v), so the font file bytes that gg hands to fonsAddFontMem() (a GC allocation) are
-// referenced only from memory the collector never scans. The GC then frees the font and stb_truetype reads garbage
-// (assert in stbtt__GetGlyphShapeTT / crash). Keep every font's data reachable from an uncollectable block.
-static int velo_android_gc_pinned_fonts = 0;
-static void** velo_android_gc_font_pins = NULL;
-
-static inline void velo_android_gc_pin_fonts(void* ctx) {
-#if defined(FONTSTASH_IMPLEMENTATION)
-	FONScontext* s = (FONScontext*)ctx;
-	if (s == NULL || s->nfonts <= velo_android_gc_pinned_fonts) {
-		return;
-	}
-	void** pins = (void**)GC_MALLOC_UNCOLLECTABLE((size_t)s->nfonts * sizeof(void*));
-	for (int i = 0; i < s->nfonts; i++) {
-		pins[i] = (s->fonts[i] != NULL) ? (void*)s->fonts[i]->data : NULL;
-	}
-	if (velo_android_gc_font_pins != NULL) {
-		GC_FREE(velo_android_gc_font_pins);
-	}
-	velo_android_gc_font_pins = pins;
-	velo_android_gc_pinned_fonts = s->nfonts;
-#else
-	(void)ctx;
-#endif
-}
 #else
 static inline void velo_android_gc_register_thread(void) {}
 static inline void velo_android_gc_collect(void) {}
 static inline void velo_android_gc_disable(void) {}
 static inline void velo_android_gc_enable(void) {}
 static inline void velo_android_gc_release_ui_thread(void) {}
-static inline void velo_android_gc_pin_fonts(void* ctx) { (void)ctx; }
 #endif

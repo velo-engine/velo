@@ -5,7 +5,7 @@ import sokol.sapp
 
 // Layers: the app draws a 3D world between the 2D world and the HUD when one is installed (see Renderer.hud_layer).
 // gg's render context draws everything it recorded at once, so each layer is recorded into a context of its own:
-// `ctx.r` is the one of the current layer, and everything (gg, fontstash, this module) draws into ctx.r.
+// `ctx.r` is the one of the current layer, and everything (gg, its text, this module) draws into ctx.r.
 
 fn (r &Renderer) new_layer_context(max_vertices int, max_commands int) &ggr.Context {
 	return ggr.new_context(
@@ -39,9 +39,10 @@ pub fn (mut r Renderer) use_world_layer() {
 	r.ctx.r = r.world_ctx
 }
 
-// flush_text uploads the glyphs rasterized this frame, as gg.Context.end does. Call it once per frame, before the
-// render pass, when ending the frame without gg.
-pub fn (r &Renderer) flush_text() {
+// flush_text uploads the glyphs rasterized this frame, the renderer's and gg's own. Call it once per frame, after
+// everything is drawn and before the render pass (gg.Context.end opens it).
+pub fn (mut r Renderer) flush_text() {
+	r.glyphs.flush()
 	if r.ctx.font_inited {
 		r.ctx.ft.flush()
 	}
