@@ -21,6 +21,7 @@ const vs_view_proj = 0 // 4 slots
 const vs_model = 4 // 4 slots
 const vs_bones = 8 // 3 slots per bone (rows of a 3x4 matrix)
 const vs_static_slots = 8
+const vs_inst_slots = 4 // only the view-projection
 const vs_skinned_slots = 8 + 3 * max_bones
 
 // fragment shader uniforms (vec4 slots)
@@ -69,9 +70,64 @@ fn glsl_header(lang Lang) string {
 	}
 }
 
-fn mesh_vs(lang Lang, skinned bool) string {
-	slots := if skinned { vs_skinned_slots } else { vs_static_slots }
+// MeshKind — where the mesh vertex shader finds the model matrix and the bones.
+enum MeshKind {
+	plain     // one mesh, its matrix in the uniforms
+	skinned   // the same, and the bones
+	instanced // many copies: the matrix and the tint come from the instance buffer (see Instance)
+}
+
+fn mesh_kind(many bool, skinned bool) MeshKind {
+	return if many {
+		MeshKind.instanced
+	} else if skinned {
+		MeshKind.skinned
+	} else {
+		MeshKind.plain
+	}
+}
+
+fn (k MeshKind) slots() int {
+	return match k {
+		.plain { vs_static_slots }
+		.skinned { vs_skinned_slots }
+		.instanced { vs_inst_slots }
+	}
+}
+
+fn (k MeshKind) attrs() []string {
+	return match k {
+		.instanced { ['position', 'normal', 'uv', 'i_row0', 'i_row1', 'i_row2', 'i_tint'] }
+		else { ['position', 'normal', 'uv', 'joints', 'weights'] }
+	}
+}
+
+// model_from_rows: the model matrix out of the instance's three rows (INST. = `in.` in Metal, nothing in GLSL).
+const model_from_rows = '	mat4 model = mat4(vec4(INST.i_row0.x, INST.i_row1.x, INST.i_row2.x, 0.0), vec4(INST.i_row0.y, INST.i_row1.y, INST.i_row2.y, 0.0),
+		vec4(INST.i_row0.z, INST.i_row1.z, INST.i_row2.z, 0.0), vec4(INST.i_row0.w, INST.i_row1.w, INST.i_row2.w, 1.0));
+'
+
+fn mesh_vs(lang Lang, kind MeshKind) string {
+	slots := kind.slots()
+	skinned := kind == .skinned
+	inst := kind == .instanced
 	if lang == .msl {
+		extra_in := if inst {
+			'	float4 i_row0 [[attribute(3)]];
+	float4 i_row1 [[attribute(4)]];
+	float4 i_row2 [[attribute(5)]];
+	float4 i_tint [[attribute(6)]];'
+		} else {
+			'	float4 joints [[attribute(3)]];
+	float4 weights [[attribute(4)]];'
+		}
+		extra_out := if inst { '	float4 tint [[user(locn3)]];' } else { '' }
+		set_tint := if inst { '	o.tint = in.i_tint;' } else { '' }
+		model := if inst {
+			msl_glue(model_from_rows).replace('INST.', 'in.')
+		} else {
+			'	float4x4 model = float4x4(u.p[4], u.p[5], u.p[6], u.p[7]);'
+		}
 		skin := if skinned {
 			'
 	float4 r0 = float4(0.0), r1 = float4(0.0), r2 = float4(0.0);
@@ -98,20 +154,21 @@ struct vs_in {
 	float3 position [[attribute(0)]];
 	float3 normal [[attribute(1)]];
 	float2 uv [[attribute(2)]];
-	float4 joints [[attribute(3)]];
-	float4 weights [[attribute(4)]];
+${extra_in}
 };
 struct vs_out {
 	float4 pos [[position]];
 	float3 world [[user(locn0)]];
 	float3 normal [[user(locn1)]];
 	float2 uv [[user(locn2)]];
+${extra_out}
 };
 vertex vs_out main0(vs_in in [[stage_in]], constant params& u [[buffer(0)]]) {
 	vs_out o;
 ${skin}
 	float4x4 vp = float4x4(u.p[0], u.p[1], u.p[2], u.p[3]);
-	float4x4 model = float4x4(u.p[4], u.p[5], u.p[6], u.p[7]);
+${model}
+${set_tint}
 	float4 w = model * float4(pos, 1.0);
 	o.world = w.xyz;
 	// normals follow the cofactor matrix (the inverse transpose up to a scale): right when the axes scale differently
@@ -144,20 +201,36 @@ ${skin}
 	vec3 nrm = normal;
 '
 	}
+	extra_in := if inst {
+		'layout(location = 3) in vec4 i_row0;
+layout(location = 4) in vec4 i_row1;
+layout(location = 5) in vec4 i_row2;
+layout(location = 6) in vec4 i_tint;
+out vec4 v_tint;'
+	} else {
+		'layout(location = 3) in vec4 joints;
+layout(location = 4) in vec4 weights;'
+	}
+	set_tint := if inst { '	v_tint = i_tint;' } else { '' }
+	model := if inst {
+		model_from_rows.replace('INST.', '')
+	} else {
+		'	mat4 model = mat4(vs_params[4], vs_params[5], vs_params[6], vs_params[7]);'
+	}
 	return glsl_header(lang) +
 		'uniform vec4 vs_params[${slots}];
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
 layout(location = 2) in vec2 uv;
-layout(location = 3) in vec4 joints;
-layout(location = 4) in vec4 weights;
+${extra_in}
 out vec3 v_world;
 out vec3 v_normal;
 out vec2 v_uv;
 void main() {
 ${skin}
 	mat4 vp = mat4(vs_params[0], vs_params[1], vs_params[2], vs_params[3]);
-	mat4 model = mat4(vs_params[4], vs_params[5], vs_params[6], vs_params[7]);
+${model}
+${set_tint}
 	vec4 w = model * vec4(pos, 1.0);
 	v_world = w.xyz;
 	// normals follow the cofactor matrix (the inverse transpose up to a scale): right when the axes scale differently
@@ -197,7 +270,7 @@ const atlas_inner = '${f32(terrain_cell - 2 * terrain_pad) / f32(2 * terrain_cel
 const atlas_pad = '${f32(terrain_pad) / f32(2 * terrain_cell):.6f}'
 
 // the lighting, shared by both languages (P = fs params array, T = sampled texel, W = world position, N = normal,
-// UV = texture coordinates; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
+// UV = texture coordinates, INST_TINT = the instance's color; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
 const light_body = '
 		vec4 tx = T;
 		int mflags = int(P[${fs_material}].z + 0.5);
@@ -219,7 +292,7 @@ const light_body = '
 			if (sw.a > 0.004) { tx += TEX_NG(lf + vec2(0.5, 0.5), gx, gy) * sw.a; }
 			tx.a = 1.0;
 		}
-		vec4 base = tx * P[${fs_tint}];
+		vec4 base = tx * P[${fs_tint}] * INST_TINT;
 		vec3 col;
 		if (P[${fs_fog}].w > 0.5) {
 			col = base.rgb + P[${fs_emissive}].rgb;
@@ -348,10 +421,12 @@ fn msl_glue(src string) string {
 		'float4x4').replace('inversesqrt', 'rsqrt').replace('dFdx', 'dfdx').replace('dFdy', 'dfdy')
 }
 
-fn mesh_fs(lang Lang) string {
+fn mesh_fs(lang Lang, inst bool) string {
 	if lang == .msl {
+		tint_in := if inst { '	float4 tint [[user(locn3)]];' } else { '' }
 		funcs := msl_glue(light_funcs)
-		body := msl_glue(light_body.replace('P[', 'u.p[').replace('TEX_NG(lf + vec2(0.5, 0.0), gx, gy)',
+		body := msl_glue(light_body.replace('INST_TINT', if inst { 'in.tint' } else { 'vec4(1.0)' }).replace('P[',
+			'u.p[').replace('TEX_NG(lf + vec2(0.5, 0.0), gx, gy)',
 			'ntex.sample(smp, lf + vec2(0.5, 0.0), gradient2d(gx, gy))').replace('TEX_NG(lf + vec2(0.0, 0.5), gx, gy)',
 			'ntex.sample(smp, lf + vec2(0.0, 0.5), gradient2d(gx, gy))').replace('TEX_NG(lf + vec2(0.5, 0.5), gx, gy)',
 			'ntex.sample(smp, lf + vec2(0.5, 0.5), gradient2d(gx, gy))').replace('TEX_NG(lf, gx, gy)',
@@ -365,6 +440,7 @@ struct fs_in {
 	float3 world [[user(locn0)]];
 	float3 normal [[user(locn1)]];
 	float2 uv [[user(locn2)]];
+${tint_in}
 };
 ${funcs}
 fragment float4 main0(fs_in in [[stage_in]], constant params& u [[buffer(0)]], texture2d<float> tex [[texture(0)]], texture2d<float> ntex [[texture(1)]], texture2d<float> mtex [[texture(2)]], texture2d<float> stex [[texture(3)]], sampler smp [[sampler(0)]], sampler ssmp [[sampler(1)]]) {
@@ -377,7 +453,9 @@ ${body}
 }
 '
 	}
-	body := light_body.replace('P[', 'fs_params[').replace('TEX_NG(', 'textureGrad(nrm_smp, ').replace('TEX_N(',
+	tint_in := if inst { 'in vec4 v_tint;' } else { '' }
+	body := light_body.replace('INST_TINT', if inst { 'v_tint' } else { 'vec4(1.0)' }).replace('P[',
+		'fs_params[').replace('TEX_NG(', 'textureGrad(nrm_smp, ').replace('TEX_N(',
 		'texture(nrm_smp, ').replace('TEX_MR(',
 		'texture(mr_smp, ').replace('TEX_SH(', 'texture(shadow_smp, ')
 	return glsl_header(lang) +
@@ -389,6 +467,7 @@ uniform sampler2D shadow_smp;
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
+${tint_in}
 layout(location = 0) out vec4 frag_color;
 ${light_funcs}
 void main() {

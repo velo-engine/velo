@@ -84,6 +84,8 @@ mut:
 	shd_bb    gfx.Shader
 	shd_sh    gfx.Shader // shadow map depth, static meshes
 	shd_shsk  gfx.Shader // shadow map depth, skinned meshes
+	shd_inst  gfx.Shader // many copies of a mesh (see instancing.v)
+	shd_shin  gfx.Shader // shadow map depth, many copies
 	pips      map[int]gfx.Pipeline // pipeline_key -> pipeline
 	smp       gfx.Sampler          // linear, repeat
 	smp_clamp gfx.Sampler
@@ -107,6 +109,8 @@ mut:
 	bb_vbuf   gfx.Buffer
 	bb_ibuf   gfx.Buffer
 	bb_verts  []BVertex
+	inst_buf  gfx.Buffer // Instance data, a stream buffer
+	inst_size int        // its size in bytes, 0 = not made yet
 }
 
 // scene_pipeline: added to the key of a pipeline made for the offscreen scene target.
@@ -130,16 +134,15 @@ fn (mut g Gpu) init() bool {
 		return false
 	}
 	g.lang = lang
-	mesh_attrs := ['position', 'normal', 'uv', 'joints', 'weights']
 	mesh_images := [ShaderImage{'tex_smp', 0}, ShaderImage{'nrm_smp', 0}, ShaderImage{'mr_smp', 0},
 		ShaderImage{'shadow_smp', 1}]
-	g.shd_mesh = make_shader(lang, mesh_vs(lang, false), mesh_fs(lang), mesh_attrs,
+	g.shd_mesh = make_shader(lang, mesh_vs(lang, .plain), mesh_fs(lang, false), MeshKind.plain.attrs(),
 		vs_static_slots, fs_slots, 'velo3d-mesh', mesh_images) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
 	}
-	g.shd_skin = make_shader(lang, mesh_vs(lang, true), mesh_fs(lang), mesh_attrs,
+	g.shd_skin = make_shader(lang, mesh_vs(lang, .skinned), mesh_fs(lang, false), MeshKind.skinned.attrs(),
 		vs_skinned_slots, fs_slots, 'velo3d-skinned', mesh_images) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
@@ -151,14 +154,26 @@ fn (mut g Gpu) init() bool {
 		g.failed = true
 		return false
 	}
-	g.shd_sh = make_shader(lang, mesh_vs(lang, false), shadow_fs(lang), mesh_attrs, vs_static_slots,
+	g.shd_sh = make_shader(lang, mesh_vs(lang, .plain), shadow_fs(lang), MeshKind.plain.attrs(), vs_static_slots,
 		0, 'velo3d-shadow', []ShaderImage{}) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
 	}
-	g.shd_shsk = make_shader(lang, mesh_vs(lang, true), shadow_fs(lang), mesh_attrs,
+	g.shd_shsk = make_shader(lang, mesh_vs(lang, .skinned), shadow_fs(lang), MeshKind.skinned.attrs(),
 		vs_skinned_slots, 0, 'velo3d-shadow-skinned', []ShaderImage{}) or {
+		eprintln('[render3d] ${err}')
+		g.failed = true
+		return false
+	}
+	g.shd_inst = make_shader(lang, mesh_vs(lang, .instanced), mesh_fs(lang, true), MeshKind.instanced.attrs(),
+		vs_inst_slots, fs_slots, 'velo3d-instanced', mesh_images) or {
+		eprintln('[render3d] ${err}')
+		g.failed = true
+		return false
+	}
+	g.shd_shin = make_shader(lang, mesh_vs(lang, .instanced), shadow_fs(lang), MeshKind.instanced.attrs(),
+		vs_inst_slots, 0, 'velo3d-shadow-instanced', []ShaderImage{}) or {
 		eprintln('[render3d] ${err}')
 		g.failed = true
 		return false
@@ -212,9 +227,9 @@ fn (mut g Gpu) init() bool {
 }
 
 // pipeline: kind 0 = mesh, 1 = skinned mesh, 2 = billboard, 3 = shadow map (mesh), 4 = shadow map (skinned mesh),
-// 5 = the post-processing of the whole picture.
+// 5 = the post-processing of the whole picture, 6 = instanced mesh, 7 = shadow map (instanced mesh).
 fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
-	to_scene := g.in_scene_pass && kind < 3
+	to_scene := g.in_scene_pass && kind in [0, 1, 2, 6]
 	key := pipeline_key(kind, blend, cull) + if to_scene { scene_pipeline } else { 0 }
 	if p := g.pips[key] {
 		return p
@@ -241,6 +256,8 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 			1 { g.shd_skin }
 			3 { g.shd_sh }
 			4 { g.shd_shsk }
+			6 { g.shd_inst }
+			7 { g.shd_shin }
 			else { g.shd_mesh }
 		}
 		pd.layout.buffers[0].stride = int(sizeof(Vertex))
@@ -256,13 +273,25 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 			format: .float2
 			offset: 24
 		}
-		pd.layout.attrs[3] = gfx.VertexAttrDesc{
-			format: .float4
-			offset: 32
-		}
-		pd.layout.attrs[4] = gfx.VertexAttrDesc{
-			format: .float4
-			offset: 48
+		if kind == 6 || kind == 7 {
+			pd.layout.buffers[1].stride = int(sizeof(Instance))
+			pd.layout.buffers[1].step_func = .per_instance
+			for i in 0 .. 4 {
+				pd.layout.attrs[3 + i] = gfx.VertexAttrDesc{
+					buffer_index: 1
+					format:       .float4
+					offset:       i * 16
+				}
+			}
+		} else {
+			pd.layout.attrs[3] = gfx.VertexAttrDesc{
+				format: .float4
+				offset: 32
+			}
+			pd.layout.attrs[4] = gfx.VertexAttrDesc{
+				format: .float4
+				offset: 48
+			}
 		}
 	}
 	pd.index_type = .uint32
@@ -292,7 +321,7 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 		}
 	}
 
-	if kind == 3 || kind == 4 {
+	if kind in [3, 4, 7] {
 		C.velo3d_shadow_target(&pd)
 	} else if kind == 5 {
 		// over everything; its colors are premultiplied

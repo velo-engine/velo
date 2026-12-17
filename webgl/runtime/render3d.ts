@@ -868,6 +868,7 @@ export const max_point_lights = 4
 
 const vs_bones = 8 // 3 vec4 slots per bone (rows of a 3x4 matrix)
 const vs_static_slots = 8
+const vs_inst_slots = 4 // only the view-projection
 const vs_skinned_slots = 8 + 3 * max_bones
 
 const fs_sun_dir = 0
@@ -893,8 +894,30 @@ const mat_receive = 8
 
 const glsl_header = '#version 300 es\nprecision highp float;\nprecision highp int;\n'
 
-function mesh_vs(skinned: boolean): string {
-	const slots = skinned ? vs_skinned_slots : vs_static_slots
+// MeshKind — where the mesh vertex shader finds the model matrix: in the uniforms (plain, skinned), or in the
+// instance buffer together with the tint (instanced: many copies in one call, render3d/instancing.v).
+type MeshKind = 'plain' | 'skinned' | 'instanced'
+
+const mesh_attrs = ['position', 'normal', 'uv', 'joints', 'weights']
+const inst_attrs = ['position', 'normal', 'uv', 'i_row0', 'i_row1', 'i_row2', 'i_tint']
+
+function mesh_vs(kind: MeshKind): string {
+	const skinned = kind === 'skinned'
+	const inst = kind === 'instanced'
+	const slots = inst ? vs_inst_slots : skinned ? vs_skinned_slots : vs_static_slots
+	const extra_in = inst
+		? `layout(location = 3) in vec4 i_row0;
+layout(location = 4) in vec4 i_row1;
+layout(location = 5) in vec4 i_row2;
+layout(location = 6) in vec4 i_tint;
+out vec4 v_tint;`
+		: `layout(location = 3) in vec4 joints;
+layout(location = 4) in vec4 weights;`
+	const model = inst
+		? `	mat4 model = mat4(vec4(i_row0.x, i_row1.x, i_row2.x, 0.0), vec4(i_row0.y, i_row1.y, i_row2.y, 0.0),
+		vec4(i_row0.z, i_row1.z, i_row2.z, 0.0), vec4(i_row0.w, i_row1.w, i_row2.w, 1.0));
+	v_tint = i_tint;`
+		: '	mat4 model = mat4(vs_params[4], vs_params[5], vs_params[6], vs_params[7]);'
 	const skin = skinned
 		? `
 	vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0);
@@ -918,15 +941,14 @@ function mesh_vs(skinned: boolean): string {
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec3 normal;
 layout(location = 2) in vec2 uv;
-layout(location = 3) in vec4 joints;
-layout(location = 4) in vec4 weights;
+${extra_in}
 out vec3 v_world;
 out vec3 v_normal;
 out vec2 v_uv;
 void main() {
 ${skin}
 	mat4 vp = mat4(vs_params[0], vs_params[1], vs_params[2], vs_params[3]);
-	mat4 model = mat4(vs_params[4], vs_params[5], vs_params[6], vs_params[7]);
+${model}
 	vec4 w = model * vec4(pos, 1.0);
 	v_world = w.xyz;
 	// normals follow the cofactor matrix (the inverse transpose up to a scale): right when the axes scale differently
@@ -968,7 +990,7 @@ vec3 pbr_brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec
 // the lighting, as in render3d/shaders.v (P = fs params array, T = sampled texel, W = world position, N = normal,
 // UV = texture coordinates; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
 const light_body = `
-	vec4 base = T * P[${fs_tint}];
+	vec4 base = T * P[${fs_tint}] * INST_TINT;
 	vec3 col;
 	if (P[${fs_fog}].w > 0.5) {
 		col = base.rgb + P[${fs_emissive}].rgb;
@@ -1081,8 +1103,9 @@ const light_body = `
 	}
 `
 
-function mesh_fs(): string {
+function mesh_fs(inst: boolean): string {
 	const body = light_body
+		.replace('INST_TINT', inst ? 'v_tint' : 'vec4(1.0)')
 		.replace(/P\[/g, 'fs_params[')
 		.replace(/TEX_N\(/g, 'texture(nrm_smp, ')
 		.replace(/TEX_MR\(/g, 'texture(mr_smp, ')
@@ -1097,6 +1120,7 @@ uniform sampler2D shadow_smp;
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
+${inst ? 'in vec4 v_tint;' : ''}
 layout(location = 0) out vec4 frag_color;
 ${light_funcs}
 void main() {
@@ -1257,6 +1281,15 @@ interface Program {
 	fs_params: WebGLUniformLocation | null
 }
 
+// Instancing — what it takes to draw many copies of a mesh in one call.
+interface Instancing {
+	prog: Program
+	shadow_prog: Program
+	buf: WebGLBuffer // INST_FLOATS per copy
+	divisor: (index: number, n: number) => void
+	draw: (count: number, index_type: number, copies: number) => void
+}
+
 interface GpuMesh {
 	vbuf: WebGLBuffer
 	ibuf: WebGLBuffer
@@ -1287,6 +1320,7 @@ interface SceneTarget {
 }
 
 const max_billboards = 16384
+const INST_FLOATS = 16 // three rows of the model matrix, the tint
 const BB_FLOATS = 6 // x y z u v rgba8 per vertex (24 bytes)
 
 class Gpu {
@@ -1299,6 +1333,7 @@ class Gpu {
 	bb_prog: Program | null = null
 	sh_prog: Program | null = null // shadow map depth, static meshes
 	shsk_prog: Program | null = null // shadow map depth, skinned meshes
+	inst: Instancing | null = null // null: the browser cannot
 	derivatives = false
 	shadow: ShadowMap | null = null
 	post_prog: Program | null = null // PostProcess3D, made when a scene first uses one
@@ -1325,17 +1360,17 @@ class Gpu {
 		this.aniso = gl.getExtension('EXT_texture_filter_anisotropic')
 		this.derivatives = this.webgl2 || gl.getExtension('OES_standard_derivatives') !== null
 		try {
-			const mesh_attrs = ['position', 'normal', 'uv', 'joints', 'weights']
-			this.mesh_prog = this.program(mesh_vs(false), mesh_fs(), mesh_attrs, 'mesh')
-			this.skin_prog = this.program(mesh_vs(true), mesh_fs(), mesh_attrs, 'skinned')
+			this.mesh_prog = this.program(mesh_vs('plain'), mesh_fs(false), mesh_attrs, 'mesh')
+			this.skin_prog = this.program(mesh_vs('skinned'), mesh_fs(false), mesh_attrs, 'skinned')
 			this.bb_prog = this.program(billboard_vs, billboard_fs, ['position', 'uv', 'color'], 'billboard')
-			this.sh_prog = this.program(mesh_vs(false), shadow_fs, mesh_attrs, 'shadow')
-			this.shsk_prog = this.program(mesh_vs(true), shadow_fs, mesh_attrs, 'shadow-skinned')
+			this.sh_prog = this.program(mesh_vs('plain'), shadow_fs, mesh_attrs, 'shadow')
+			this.shsk_prog = this.program(mesh_vs('skinned'), shadow_fs, mesh_attrs, 'shadow-skinned')
 		} catch (e) {
 			console.error(`[render3d] ${V.as_error(e).message}`)
 			this.failed = true
 			return false
 		}
+		this.init_instancing()
 		this.white = this.make_texture(new Uint8Array([255, 255, 255, 255]), 1, 1, false)
 		this.bb_vbuf = gl.createBuffer()
 		const idx = new Uint16Array(max_billboards * 6)
@@ -1348,6 +1383,30 @@ class Gpu {
 		gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, idx, gl.STATIC_DRAW)
 		this.ok = true
 		return true
+	}
+
+	// init_instancing: part of WebGL 2, an extension of WebGL 1. Without it every mesh is drawn on its own.
+	init_instancing() {
+		const gl = this.gl
+		let divisor: (index: number, n: number) => void
+		let draw: Instancing['draw']
+		if (this.webgl2) {
+			const gl2 = gl as unknown as WebGL2RenderingContext
+			divisor = (i, n) => gl2.vertexAttribDivisor(i, n)
+			draw = (count, type, copies) => gl2.drawElementsInstanced(gl2.TRIANGLES, count, type, 0, copies)
+		} else {
+			const ext = gl.getExtension('ANGLE_instanced_arrays')
+			if (ext === null) return
+			divisor = (i, n) => ext.vertexAttribDivisorANGLE(i, n)
+			draw = (count, type, copies) => ext.drawElementsInstancedANGLE(gl.TRIANGLES, count, type, 0, copies)
+		}
+		try {
+			const prog = this.program(mesh_vs('instanced'), mesh_fs(true), inst_attrs, 'instanced')
+			const shadow_prog = this.program(mesh_vs('instanced'), shadow_fs, inst_attrs, 'shadow-instanced')
+			this.inst = { prog, shadow_prog, buf: gl.createBuffer()!, divisor, draw }
+		} catch (e) {
+			console.error(`[render3d] no instancing: ${V.as_error(e).message}`)
+		}
 	}
 
 	program(vs: string, fs: string, attrs: string[], label: string): Program {
@@ -1764,7 +1823,8 @@ interface DrawItem {
 	sized: boolean
 	// the draw order of opaque items (see sort_solid)
 	band: number
-	state: string
+	state: number // equal for items that draw together (see look_state)
+	lights: LightPoint[] // the point lights that shine on it
 }
 
 class Lights {
@@ -1841,6 +1901,7 @@ function casts_into_view(it: DrawItem, planes: number[][], light_dir: Vec3): boo
 
 // LightPoint — a PointLight3D as the renderer uses it this frame.
 export interface LightPoint {
+	index: number // in the scene
 	pos: Vec3
 	range: number
 	r: number // color * intensity, with this frame's flicker
@@ -1849,11 +1910,11 @@ export interface LightPoint {
 	power: number // brightness without the flicker, so flickering lights do not change places in the ranking
 }
 
-function light_point(c: PointLight3D, pos: Vec3): LightPoint {
+function light_point(index: number, c: PointLight3D, pos: Vec3): LightPoint {
 	const f = c.flicker > 0 ? 1 - c.flicker * Math.random() * 0.5 : 1
 	const k = (c.intensity * f) / 255
 	const power = (Math.max(c.color.r, c.color.g, c.color.b) / 255) * c.intensity
-	return { pos, range: c.range, r: c.color.r * k, g: c.color.g * k, b: c.color.b * k, power }
+	return { index, pos, range: c.range, r: c.color.r * k, g: c.color.g * k, b: c.color.b * k, power }
 }
 
 // strongest_lights picks the (at most max_point_lights) lights that matter most to an item, brightest first. Lights
@@ -1894,14 +1955,111 @@ function sort_solid(items: DrawItem[], eye: Vec3): DrawItem[] {
 		it.band = d > 0 ? Math.trunc(2 * Math.log2(1 + d)) : band_around
 		if (it.kind === 'mesh') {
 			const c = it.comp as MeshRenderer3D
-			it.state = (c.double_sided ? 'b|' : 'a|') + (c.model_data !== null ? model_key(c.model_data) : c.mesh) + '|' + c.texture.id + '|' + c.pattern
+			it.state = look_state(it, c)
 		} else {
 			const m = (it.comp as SkinnedModel3D).data
-			it.state = m !== null ? 's|' + model_key(m) : 's'
+			it.state = m !== null ? mix(1, id_of(m)) : 1
 		}
 	}
 	// (the sort is stable: equal items keep the order of the tree)
-	return solid.sort((a, b) => a.band - b.band || (a.state < b.state ? -1 : a.state > b.state ? 1 : 0))
+	return solid.sort((a, b) => a.band - b.band || a.state - b.state)
+}
+
+// ---------- Instancing (render3d/instancing.v) ----------
+
+// Run — neighbors in the draw order that draw together: items[first .. first + count], their instance data from
+// `start` on (count > 1).
+interface Run {
+	first: number
+	count: number
+	start: number
+}
+
+// id_of: a number for each distinct string or model, to compare and hash them by.
+const string_ids = new Map<string, number>()
+function id_of(x: string | model3d.Model): number {
+	if (typeof x !== 'string') return model_id(x)
+	let id = string_ids.get(x)
+	if (id === undefined) {
+		id = string_ids.size + 1
+		string_ids.set(x, id)
+	}
+	return id
+}
+
+function mix(h: number, v: number): number {
+	return Math.imul(h ^ v, 16777619) >>> 0
+}
+
+function shape_state(c: MeshRenderer3D): number {
+	if (c.model_data !== null) return mix(2166136261, -id_of(c.model_data))
+	const h = mix(2166136261, id_of(c.mesh))
+	return c.mesh === 'grid' ? mix(h, c.grid_cells) : h
+}
+
+// look_state: equal for items that same_look accepts (fractions are rounded, same_look has the last word).
+function look_state(it: DrawItem, c: MeshRenderer3D): number {
+	let h = shape_state(c)
+	h = mix(h, id_of(c.texture.id))
+	h = mix(h, id_of(c.pattern))
+	h = mix(h, id_of(c.normal_map.id))
+	h = mix(h, id_of(c.metal_rough_map.id))
+	h = mix(h, pack_color(c.emissive))
+	h = mix(h, c.rim * 4096)
+	h = mix(h, c.metallic * 4096)
+	h = mix(h, c.roughness * 4096)
+	h = mix(h, c.normal_strength * 4096)
+	h = mix(h, c.uv_scale.x * 4096)
+	h = mix(h, c.uv_scale.y * 4096)
+	h = mix(h, c.uv_offset.x * 4096)
+	h = mix(h, c.uv_offset.y * 4096)
+	h = mix(h, (c.pbr ? 1 : 0) | (c.unlit ? 2 : 0) | (c.receive_shadow ? 4 : 0) | (c.double_sided ? 8 : 0))
+	for (const l of it.lights) h = mix(h, l.index + 1)
+	return h
+}
+
+// same_shape: both meshes draw the same geometry.
+function same_shape(a: MeshRenderer3D, b: MeshRenderer3D): boolean {
+	if (a.model_data !== b.model_data) return false
+	return a.model_data !== null || (a.mesh === b.mesh && (a.mesh !== 'grid' || a.grid_cells === b.grid_cells))
+}
+
+// same_look: everything the uniforms, the textures and the GL state are made from is equal, so the two differ in
+// their matrix and color only. A new field that changes how a mesh is shaded belongs here and in look_state.
+function same_look(p: DrawItem, q: DrawItem): boolean {
+	const a = p.comp as MeshRenderer3D
+	const b = q.comp as MeshRenderer3D
+	if (p.lights.length !== q.lights.length) return false
+	for (let i = 0; i < p.lights.length; i++) if (p.lights[i] !== q.lights[i]) return false
+	return (
+		a.pbr === b.pbr && a.unlit === b.unlit && a.double_sided === b.double_sided && a.receive_shadow === b.receive_shadow &&
+		a.rim === b.rim && a.metallic === b.metallic && a.roughness === b.roughness && a.normal_strength === b.normal_strength &&
+		pack_color(a.emissive) === pack_color(b.emissive) &&
+		a.uv_scale.x === b.uv_scale.x && a.uv_scale.y === b.uv_scale.y && a.uv_offset.x === b.uv_offset.x && a.uv_offset.y === b.uv_offset.y &&
+		a.pattern === b.pattern && a.texture.id === b.texture.id && a.normal_map.id === b.normal_map.id && a.metal_rough_map.id === b.metal_rough_map.id
+	)
+}
+
+// plan_runs cuts sorted items into runs of equal ones. `shapes`: only the geometry has to be equal (the shadow map
+// has no colors).
+export function plan_runs(items: DrawItem[], shapes: boolean): Run[] {
+	const runs: Run[] = []
+	let start = 0
+	for (let i = 0; i < items.length; ) {
+		const a = items[i]
+		let n = 1
+		if (a.kind === 'mesh') {
+			while (i + n < items.length) {
+				const b = items[i + n]
+				if (b.kind !== 'mesh' || !same_shape(a.comp as MeshRenderer3D, b.comp as MeshRenderer3D) || (!shapes && !same_look(a, b))) break
+				n++
+			}
+		}
+		runs.push({ first: i, count: n, start })
+		if (n > 1) start += n
+		i += n
+	}
+	return runs
 }
 
 // Renderer3D draws the 3D components of a scene into the canvas. velo.app calls it between the 2D world and the
@@ -1932,6 +2090,11 @@ export class Renderer3D {
 	// Samples per pixel of the 3D world (App's `msaa`; 1 = no anti-aliasing). WebGL 2 only.
 	msaa = 4
 	lights: LightPoint[] = []
+	// Opaque meshes that differ only in place and color are drawn together. `instanced` counts the meshes drawn that
+	// way in the main pass, each as one of many in a draw call.
+	instancing = true
+	instanced = 0
+	inst_data = new Float32Array(256 * INST_FLOATS)
 	// background drawn by the 3D pass: clear to the fog color instead of the app's background
 	clear_to_fog = true
 	// the sun's shadow map of this frame (see render_shadow_map): set when it was rendered, read by setup_fs
@@ -1982,7 +2145,10 @@ export class Renderer3D {
 			this.culled = before - this.items.length
 			this.lights = fr.points.filter((l) => sphere_visible(planes, l.pos, l.range))
 		}
-		for (const it of this.items) it.dist = it.world.translation_part().distance(cam.eye)
+		for (const it of this.items) {
+			it.dist = it.world.translation_part().distance(cam.eye)
+			this.pick_lights(it)
+		}
 		// The world goes into a texture first, put on the canvas at the end: to anti-alias it (the canvas itself has no
 		// MSAA, see Gfx) and to grade it when there is a PostProcess3D. On dense screens 2 samples are enough.
 		const post = this.post !== null && gpu.ensure_post() ? (this.post as PostProcess3D) : null
@@ -2012,7 +2178,10 @@ export class Renderer3D {
 		try {
 			this.setup_fs(fr.env, fr.sun, fr.has_sun)
 			// opaque first, then the background where nothing covers it, the blob shadows, and transparent things far to near
-			for (const it of sort_solid(this.items, cam.eye)) this.draw_item(it)
+			const solid = sort_solid(this.items, cam.eye)
+			const runs = this.runs_of(solid, false)
+			this.instanced = runs.reduce((n, r) => n + (r.count > 1 ? r.count : 0), 0)
+			for (const run of runs) this.draw_item(solid[run.first], run)
 			if (this.clear_to_fog) this.draw_background(fr.env)
 			this.bb.clear()
 			this.order.length = 0
@@ -2148,7 +2317,10 @@ export class Renderer3D {
 		gl.clearColor(1, 1, 1, 1)
 		gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT)
 		try {
-			for (const it of casters) this.draw_shadow_item(it, light_vp)
+			// equal shapes after each other
+			for (const it of casters) it.state = it.kind === 'mesh' ? shape_state(it.comp as MeshRenderer3D) : -1
+			casters.sort((a, b) => a.state - b.state)
+			for (const run of this.runs_of(casters, true)) this.draw_shadow_item(casters[run.first], light_vp, run)
 		} finally {
 			gl.bindFramebuffer(gl.FRAMEBUFFER, prev_fb)
 			gl.clearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3])
@@ -2165,7 +2337,7 @@ export class Renderer3D {
 		return false
 	}
 
-	draw_shadow_item(it: DrawItem, light_vp: Mat4) {
+	draw_shadow_item(it: DrawItem, light_vp: Mat4, run: Run) {
 		const gpu = this.gpu!
 		if (it.kind === 'mesh') {
 			const c = it.comp as MeshRenderer3D
@@ -2174,11 +2346,11 @@ export class Renderer3D {
 				const key = model_key(m)
 				for (let i = 0; i < m.meshes.length; i++) {
 					const gm = gpu.mesh_for(`${key}:${i}`, m.meshes[i])
-					if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, null)
+					if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, null, run)
 				}
 			} else {
 				const gm = this.primitive_mesh(c)
-				if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, null)
+				if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, null, run)
 			}
 		} else if (it.kind === 'skinned') {
 			const s = it.comp as SkinnedModel3D
@@ -2186,15 +2358,19 @@ export class Renderer3D {
 			const key = model_key(m)
 			for (let i = 0; i < m.meshes.length; i++) {
 				const gm = gpu.mesh_for(`${key}:${i}`, m.meshes[i])
-				if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, gm.skinned ? s.skin : null)
+				if (gm !== null) this.draw_shadow_mesh(gm, it.world, light_vp, gm.skinned ? s.skin : null, null)
 			}
 		}
 	}
 
-	draw_shadow_mesh(gm: GpuMesh, world: Mat4, light_vp: Mat4, skin: Mat4[] | null) {
+	draw_shadow_mesh(gm: GpuMesh, world: Mat4, light_vp: Mat4, skin: Mat4[] | null, run: Run | null) {
 		if (gm.count === 0) return
 		const gpu = this.gpu!
 		const gl = gpu.gl
+		if (run !== null && run.count > 1) {
+			this.draw_copies(gm, gpu.inst!.shadow_prog, light_vp, run)
+			return
+		}
 		const skinned = gm.skinned && skin !== null && skin.length > 0
 		const p = skinned ? gpu.shsk_prog! : gpu.sh_prog!
 		gl.useProgram(p.prog)
@@ -2202,6 +2378,57 @@ export class Renderer3D {
 		const slots = this.fill_vs(light_vp, world, skin, skinned)
 		gl.uniform4fv(p.vs_params, this.vs.subarray(0, slots * 4))
 		gl.drawElements(gl.TRIANGLES, gm.count, gm.index_type, 0)
+		this.draw_calls++
+	}
+
+	// runs_of plans the runs of sorted items and uploads their instance data.
+	runs_of(items: DrawItem[], shapes: boolean): Run[] {
+		const gpu = this.gpu!
+		if (!this.instancing || gpu.inst === null) return items.map((_, first) => ({ first, count: 1, start: 0 }))
+		const runs = plan_runs(items, shapes)
+		let n = 0
+		for (const r of runs) if (r.count > 1) n += r.count
+		if (n === 0) return runs
+		if (this.inst_data.length < n * INST_FLOATS) this.inst_data = new Float32Array(n * 2 * INST_FLOATS)
+		const d = this.inst_data
+		let o = 0
+		for (const r of runs) {
+			if (r.count === 1) continue
+			for (let i = r.first; i < r.first + r.count; i++) {
+				const m = items[i].world.m
+				for (let row = 0; row < 3; row++) for (let c = 0; c < 4; c++) d[o++] = m[c * 4 + row]
+				const tint = (items[i].comp as MeshRenderer3D).color
+				d[o++] = tint.r / 255
+				d[o++] = tint.g / 255
+				d[o++] = tint.b / 255
+				d[o++] = tint.a / 255
+			}
+		}
+		const gl = gpu.gl
+		gl.bindBuffer(gl.ARRAY_BUFFER, gpu.inst.buf)
+		gl.bufferData(gl.ARRAY_BUFFER, d.subarray(0, o), gl.STREAM_DRAW)
+		return runs
+	}
+
+	// draw_copies draws a mesh once for each item of a run. The caller has set the fragment uniforms and the textures.
+	draw_copies(gm: GpuMesh, p: Program, vp: Mat4, run: Run) {
+		const gpu = this.gpu!
+		const gl = gpu.gl
+		const inst = gpu.inst!
+		gl.useProgram(p.prog)
+		this.bind_mesh(gl, gm)
+		gl.bindBuffer(gl.ARRAY_BUFFER, inst.buf)
+		for (let i = 0; i < 4; i++) {
+			gl.enableVertexAttribArray(3 + i)
+			gl.vertexAttribPointer(3 + i, 4, gl.FLOAT, false, INST_FLOATS * 4, (run.start * INST_FLOATS + i * 4) * 4)
+			inst.divisor(3 + i, 1)
+		}
+		gl.uniform4fv(p.vs_params, vp.m)
+		inst.draw(gm.count, gm.index_type, run.count)
+		// the other meshes and the 2D batcher step these attributes per vertex, and do not use the last two
+		for (let i = 0; i < 4; i++) inst.divisor(3 + i, 0)
+		gl.disableVertexAttribArray(5)
+		gl.disableVertexAttribArray(6)
 		this.draw_calls++
 	}
 
@@ -2225,7 +2452,7 @@ export class Renderer3D {
 					fr.has_sun = true
 				}
 			} else if (c instanceof PointLight3D) {
-				if (c.range > 0 && c.intensity > 0) fr.points.push(light_point(c, world.translation_part()))
+				if (c.range > 0 && c.intensity > 0) fr.points.push(light_point(fr.points.length, c, world.translation_part()))
 			} else if (c instanceof Camera3D) {
 				if (this.cam === null) this.cam = c
 			} else if (c instanceof PostProcess3D) {
@@ -2244,7 +2471,7 @@ export class Renderer3D {
 	}
 
 	add_item(kind: ItemKind, blend: Blend, node: core.Node, comp: core.Component, world: Mat4) {
-		const it: DrawItem = { kind, node, world, comp, blend, dist: 0, center: new Vec3(), radius: 0, sized: false, band: 0, state: '' }
+		const it: DrawItem = { kind, node, world, comp, blend, dist: 0, center: new Vec3(), radius: 0, sized: false, band: 0, state: 0, lights: [] }
 		item_sphere(it)
 		this.items.push(it)
 	}
@@ -2279,11 +2506,18 @@ export class Renderer3D {
 		}
 	}
 
-	// set_points fills the point light slots with the lights that matter most to an item.
+	// pick_lights notes the lights that matter most to an item, in the order of the scene, so items lit by the same
+	// lights compare equal.
+	pick_lights(it: DrawItem) {
+		if (this.lights.length === 0 || (it.kind !== 'mesh' && it.kind !== 'skinned')) return
+		if (it.kind === 'mesh' && (it.comp as MeshRenderer3D).unlit) return
+		it.lights = strongest_lights(this.lights, it.center, it.radius, it.sized, this.cam!.eye).sort((a, b) => a.index - b.index)
+	}
+
+	// set_points fills the point light slots with an item's lights.
 	set_points(it: DrawItem) {
-		const best = strongest_lights(this.lights, it.center, it.radius, it.sized, this.cam!.eye)
 		for (let i = 0; i < max_point_lights; i++) {
-			const l = best[i]
+			const l = it.lights[i]
 			if (l !== undefined) {
 				this.set_fs(fs_points + i * 2, l.pos.x, l.pos.y, l.pos.z, l.range)
 				this.set_fs(fs_points + i * 2 + 1, l.r, l.g, l.b, 0)
@@ -2306,9 +2540,10 @@ export class Renderer3D {
 
 	// ---------- Meshes ----------
 
-	draw_item(it: DrawItem) {
+	// draw_item draws one item, or the whole run it is the first of.
+	draw_item(it: DrawItem, run: Run | null = null) {
 		this.set_points(it)
-		if (it.kind === 'mesh') this.draw_mesh_renderer(it.comp as MeshRenderer3D, it.world)
+		if (it.kind === 'mesh') this.draw_mesh_renderer(it.comp as MeshRenderer3D, it.world, run)
 		else if (it.kind === 'skinned') this.draw_skinned(it.comp as SkinnedModel3D, it.world)
 	}
 
@@ -2352,7 +2587,7 @@ export class Renderer3D {
 		return md === null ? null : gpu.mesh_for(key, md)
 	}
 
-	draw_mesh_renderer(c: MeshRenderer3D, world: Mat4) {
+	draw_mesh_renderer(c: MeshRenderer3D, world: Mat4, run: Run | null) {
 		const gpu = this.gpu!
 		const blend = blend_from(c.blend)
 		const ck = 1 / 255
@@ -2362,7 +2597,7 @@ export class Renderer3D {
 		const user_tex = this.texture_image(c.texture) ?? gpu.pattern(c.pattern)
 		const user_nrm = this.texture_image(c.normal_map)
 		const user_mr = this.texture_image(c.metal_rough_map)
-		const tint = c.color
+		const tint = run !== null && run.count > 1 ? core.white : c.color // copies bring their own color
 		if (c.model_data !== null) {
 			const m = c.model_data
 			const key = model_key(m)
@@ -2378,7 +2613,7 @@ export class Renderer3D {
 				this.set_material(c.pbr, me.metallic, me.roughness, nrm !== null, mr !== null, c.receive_shadow, c.normal_strength)
 				const mc = me.color
 				this.set_fs(fs_tint, (tint.r / 255) * (mc.r / 255), (tint.g / 255) * (mc.g / 255), (tint.b / 255) * (mc.b / 255), tint.a / 255)
-				this.draw_gpu_mesh(gm, img, nrm, mr, world, blend, !c.double_sided, null)
+				this.draw_gpu_mesh(gm, img, nrm, mr, world, blend, !c.double_sided, null, run)
 			}
 		} else {
 			const gm = this.primitive_mesh(c)
@@ -2386,7 +2621,7 @@ export class Renderer3D {
 			this.set_fs_color(fs_tint, tint, 1)
 			this.set_material(c.pbr, c.metallic, c.roughness, user_nrm !== null, user_mr !== null, c.receive_shadow, c.normal_strength)
 			const flat = c.mesh === 'plane' || c.mesh === 'grid' || c.mesh === 'disc'
-			this.draw_gpu_mesh(gm, user_tex, user_nrm, user_mr, world, blend, !c.double_sided && !flat, null)
+			this.draw_gpu_mesh(gm, user_tex, user_nrm, user_mr, world, blend, !c.double_sided && !flat, null, run)
 		}
 		this.fs[fs_fog * 4 + 3] = 0
 	}
@@ -2468,17 +2703,17 @@ export class Renderer3D {
 
 	// draw_gpu_mesh draws one mesh with its base color texture, its normal and metallic-roughness maps (null = none)
 	// and, when this frame has one, the sun's shadow map.
-	draw_gpu_mesh(gm: GpuMesh, img: WebGLTexture, nrm: WebGLTexture | null, mr: WebGLTexture | null, world: Mat4, blend: Blend, cull: boolean, skin: Mat4[] | null) {
+	draw_gpu_mesh(gm: GpuMesh, img: WebGLTexture, nrm: WebGLTexture | null, mr: WebGLTexture | null, world: Mat4, blend: Blend, cull: boolean, skin: Mat4[] | null, run: Run | null = null) {
 		if (gm.count === 0) return
 		const gpu = this.gpu!
 		const gl = gpu.gl
+		const many = run !== null && run.count > 1
 		const skinned = gm.skinned && skin !== null && skin.length > 0
-		const p = skinned ? gpu.skin_prog! : gpu.mesh_prog!
+		const p = many ? gpu.inst!.prog : skinned ? gpu.skin_prog! : gpu.mesh_prog!
 		gl.useProgram(p.prog)
 		this.apply_blend(gl, blend)
 		if (cull) gl.enable(gl.CULL_FACE)
 		else gl.disable(gl.CULL_FACE)
-		this.bind_mesh(gl, gm)
 		const white = gpu.white!
 		gl.activeTexture(gl.TEXTURE1)
 		gl.bindTexture(gl.TEXTURE_2D, nrm ?? white)
@@ -2488,9 +2723,15 @@ export class Renderer3D {
 		gl.bindTexture(gl.TEXTURE_2D, this.shadow_on && gpu.shadow !== null ? gpu.shadow.tex : white)
 		gl.activeTexture(gl.TEXTURE0)
 		gl.bindTexture(gl.TEXTURE_2D, img)
+		gl.uniform4fv(p.fs_params, this.fs)
+		if (many) {
+			this.draw_copies(gm, p, this.vp, run)
+			this.triangles += Math.trunc(gm.count / 3) * run.count
+			return
+		}
+		this.bind_mesh(gl, gm)
 		const slots = this.fill_vs(this.vp, world, skin, skinned)
 		gl.uniform4fv(p.vs_params, this.vs.subarray(0, slots * 4))
-		gl.uniform4fv(p.fs_params, this.fs)
 		gl.drawElements(gl.TRIANGLES, gm.count, gm.index_type, 0)
 		this.draw_calls++
 		this.triangles += Math.trunc(gm.count / 3)
@@ -2644,12 +2885,16 @@ export class Renderer3D {
 const model_ids = new WeakMap<model3d.Model, number>()
 let next_model_id = 1
 function model_key(m: model3d.Model): string {
+	return `model:${model_id(m)}`
+}
+
+function model_id(m: model3d.Model): number {
 	let id = model_ids.get(m)
 	if (id === undefined) {
 		id = next_model_id++
 		model_ids.set(m, id)
 	}
-	return `model:${id}`
+	return id
 }
 
 export function new_renderer(db: assets.AssetDatabase): Renderer3D {

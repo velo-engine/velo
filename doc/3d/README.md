@@ -85,6 +85,15 @@ MeshRenderer3D { mesh = "sphere"  color = [230, 190, 90]  pbr = true  metallic =
 MeshRenderer3D { mesh = "cube"  pbr = true  normal_map = @asset("d3a10020")  uv_scale = [3, 1.5] }
 ```
 
+## Many copies of a mesh
+
+Opaque `MeshRenderer3D`s that look the same are drawn together, in one draw call per mesh (instancing), also into the shadow map. Nothing has to be set up. A forest of 1500 trees made of two shapes takes about 16 draw calls.
+
+- Copies may differ in **place, rotation, scale and `color`**. Everything else must be equal: the mesh or model, textures and pattern, `emissive`, `rim`, the PBR fields, `uv_scale` and the current UV offset, `unlit`, `double_sided`, `receive_shadow`, and which point lights reach them.
+- So vary `color` rather than `emissive` or `roughness` between copies, and keep the ranges of point lights short.
+- Skinned models, terrains and transparent meshes are drawn one by one.
+- `Renderer3D.draw_calls`, `shadow_draw_calls` and `instanced` show the effect; `Renderer3D.instancing = false` turns it off for comparison. In the web build `draw_calls` includes the shadow map's.
+
 ## Point lights
 
 Every frame the renderer picks up to 4 point lights for each mesh and skinned model: the brightest ones that reach it. Lights whose range is out of sight are skipped.
