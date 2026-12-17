@@ -45,33 +45,15 @@ pub fn set_fields[T](mut obj T, props map[string]Value) ! {
 					obj.$(field.name) = v.as_vec3()!
 				} $else $if field.typ is core.Color {
 					obj.$(field.name) = v.as_color()!
-				} $else $if field.typ is assets.AssetRef[assets.Texture] {
-					obj.$(field.name) = assets.AssetRef[assets.Texture]{
-						id: v.as_asset()!
-					}
-				} $else $if field.typ is assets.AssetRef[assets.SceneAsset] {
-					obj.$(field.name) = assets.AssetRef[assets.SceneAsset]{
-						id: v.as_asset()!
-					}
-				} $else $if field.typ is assets.AssetRef[assets.AudioClip] {
-					obj.$(field.name) = assets.AssetRef[assets.AudioClip]{
-						id: v.as_asset()!
-					}
-				} $else $if field.typ is assets.AssetRef[assets.TextAsset] {
-					obj.$(field.name) = assets.AssetRef[assets.TextAsset]{
-						id: v.as_asset()!
-					}
-				} $else $if field.typ is assets.AssetRef[assets.Font] {
-					obj.$(field.name) = assets.AssetRef[assets.Font]{
-						id: v.as_asset()!
-					}
-				} $else $if field.typ is assets.AssetRef[assets.Shader] {
-					obj.$(field.name) = assets.AssetRef[assets.Shader]{
-						id: v.as_asset()!
-					}
-				} $else $if field.typ is assets.AssetRef[assets.Model] {
-					obj.$(field.name) = assets.AssetRef[assets.Model]{
-						id: v.as_asset()!
+				} $else $if field.typ is $struct {
+					// AssetRef[...] is matched by type name: some V builds miscompile `field.typ is AssetRef[X]`.
+					if is_asset_ref(typeof(obj.$(field.name)).name) {
+						// AssetRef is a struct holding only the asset id.
+						unsafe {
+							*(&string(voidptr(&obj.$(field.name)))) = v.as_asset()!
+						}
+					} else {
+						used[field.name] = false
 					}
 				} $else {
 					used[field.name] = false
@@ -109,20 +91,10 @@ pub fn dump_fields[T](obj T) map[string]Value {
 				out[field.name] = vec3_value(obj.$(field.name))
 			} $else $if field.typ is core.Color {
 				out[field.name] = color_value(obj.$(field.name))
-			} $else $if field.typ is assets.AssetRef[assets.Texture] {
-				out[field.name] = Value(AssetId{obj.$(field.name).id})
-			} $else $if field.typ is assets.AssetRef[assets.SceneAsset] {
-				out[field.name] = Value(AssetId{obj.$(field.name).id})
-			} $else $if field.typ is assets.AssetRef[assets.AudioClip] {
-				out[field.name] = Value(AssetId{obj.$(field.name).id})
-			} $else $if field.typ is assets.AssetRef[assets.TextAsset] {
-				out[field.name] = Value(AssetId{obj.$(field.name).id})
-			} $else $if field.typ is assets.AssetRef[assets.Font] {
-				out[field.name] = Value(AssetId{obj.$(field.name).id})
-			} $else $if field.typ is assets.AssetRef[assets.Shader] {
-				out[field.name] = Value(AssetId{obj.$(field.name).id})
-			} $else $if field.typ is assets.AssetRef[assets.Model] {
-				out[field.name] = Value(AssetId{obj.$(field.name).id})
+			} $else $if field.typ is $struct {
+				if is_asset_ref(typeof(obj.$(field.name)).name) {
+					out[field.name] = Value(AssetId{unsafe { *(&string(voidptr(&obj.$(field.name)))) }})
+				}
 			}
 		}
 	}
@@ -137,6 +109,11 @@ pub:
 	asset_kind assets.AssetKind // asset kind accepted by an AssetRef[...] field (.unknown if not an AssetRef)
 	is_list    bool             // a []int field (any length, so not a Vec2/Color even with 2 or 4 values)
 	choices    []string         // allowed values of a string field (@['choices: a|b']), empty = any text
+}
+
+// is_asset_ref reports whether a type name is one of the assets.AssetRef[...] types.
+fn is_asset_ref(type_name string) bool {
+	return type_name.contains('AssetRef[')
 }
 
 // choices_of reads the values of a `@['choices: a|b|c']` attribute (empty without one).
