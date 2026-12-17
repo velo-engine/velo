@@ -20,6 +20,7 @@ game.run()
 | `PointLight3D` | `color`, `intensity`, `range`, `flicker` (each mesh is lit by the 4 that matter most to it) |
 | `PostProcess3D` | `exposure`, `tonemap`, `contrast`, `saturation`, `tint`, `vignette`, `vignette_radius`, `vignette_color`, `bloom`, `bloom_threshold`, `bloom_spread` |
 | `Environment3D` | `sky`, `ground`, `ambient`, `fog_density`, fog color, `linear_light` |
+| `Skybox3D` | `texture`, or `top`, `horizon`, `bottom`, `sun_size`, `sun_color`, `clouds`, `cloud_color`, `seed`; `rotation`, `brightness`, `tint`, `reflections` |
 | `MeshRenderer3D` | `mesh` or `texture`/`pattern`, `color`, `emissive`, `emissive_strength`, `rim`, `blend`, `unlit`, `uv_scale`, `uv_scroll`, `shadow`, `grid_cells` |
 | `SkinnedModel3D` | `model`, `clip`, `speed`, `looping`, `in_place`, `fade`. Methods: `play(name)`, `clips()`, `hit_flash()`, `bone_world(name) ?Mat4`, `update(dt)`. |
 | `BoneAttach3D` | Keeps a child at a bone of a SkinnedModel3D |

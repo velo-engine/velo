@@ -563,6 +563,7 @@ pub mut:
 	rotation   f32 // degrees around y
 	brightness f32        = 1
 	tint       core.Color = core.white
+	reflections f32 // how strongly PBR meshes mirror the sky, 1 = as bright as it is, 0 = off
 	pixels     []u8 @['hide']
 	sig        string @['hide'] // the fields the procedural pixels were made from
 	version    int    @['hide']

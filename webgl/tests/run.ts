@@ -573,6 +573,18 @@ async function render3d_tests() {
 	check('render3d: bloom is off by default', glow.bloom === 0)
 	glow.bloom_threshold = 2
 	check('render3d: bloom threshold stays below white without half floats', glow.bloom_range(0, false)[0] < 1 && glow.bloom_range(0, true)[0] > 1)
+	// the painted sky: the same noise as the engine's (tests/skybox3d_test.v)
+	check('render3d: noise', Math.abs(r3.value_noise(1.25, -3.5, 3) - 0.218189) < 1e-4 && Math.abs(r3.value_noise(40.1, 7.75, 20) - 0.248643) < 1e-4)
+	const sky = new r3.Skybox3D()
+	check('render3d: sky reflections are off by default', sky.reflections === 0)
+	sky.clouds = 0
+	sky.sun_size = 0
+	const px = sky.procedural_pixels(v(0, 1, 0))
+	const has_color = (o: number, c: core.Color) => Math.abs(px[o] - c.r) + Math.abs(px[o + 1] - c.g) + Math.abs(px[o + 2] - c.b) < 6
+	check('render3d: painted sky', px.length === 512 * 256 * 4 && has_color(0, sky.top) && has_color(px.length - 4, sky.bottom))
+	const sig = sky.painted_signature(v(0, 1, 0))
+	sky.reflections = 1
+	check('render3d: the sky is painted again only for what changes it', sky.painted_signature(v(0, 1, 0)) === sig && sky.painted_signature(v(1, 0, 0)) !== sig)
 	// instancing: what may share a draw call
 	const item = (set: object, lights: unknown[] = [], kind = 'mesh') => ({ kind, comp: Object.assign(new r3.MeshRenderer3D(), set), lights }) as any
 	const counts = (items: any[], shapes = false) => r3.plan_runs(items, shapes).map((r) => `${r.first}+${r.count}@${r.start}`).join(' ')

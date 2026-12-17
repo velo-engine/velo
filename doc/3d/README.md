@@ -61,7 +61,7 @@ node Main {
 | `Particles3D` | Camera-facing particles. Presets: `fire`, `smoke`, `sparkle`, `magic`, `dust`, `explosion`, `fireflies`, `portal`, `snow`, `rain`, `heal`, `embers`. Every field can also be set by hand. `emit(n)` makes bursts at the node; `emit_at(pos, n, dir)` bursts at a world position, optionally pushed along `dir` (one emitter can serve every hit spark in a scene). |
 | `Trail3D` | A ribbon left behind a moving node (dashes, swords, missiles) |
 | `Terrain3D` | A heightmap ground: `size`, `resolution`, `height`, and a noise `seed`/`frequency`/`octaves` (or a grayscale `heightmap`). `flat_radius`/`flat_blend`/`flat_height` level a spot for a town. Up to four layers (`layer0`..`layer3` textures or `color0`..`color3`, repeated `tile` times) are mixed by a splat map: sand below `sand_level`, rock on slopes steeper than `rock_slope`, dirt by noise (`dirt_amount`). Methods: `height_at(x, z)`, `normal_at(x, z)`, `paint(x, z, radius, layer, strength)` and `paint_line(...)` for roads, `build()` after changing fields. Casts and receives shadows. |
-| `Skybox3D` | The background sky: an equirectangular `texture` (2:1 panorama), or a procedural sky from `top`, `horizon`, `bottom`, a sun disk (`sun_size`, `sun_color`, placed by the scene's sun) and `clouds`. `rotation`, `brightness`, `tint`. Replaces the gradient of `Environment3D`; fog still applies to the scene. |
+| `Skybox3D` | The background sky: an equirectangular `texture` (2:1 panorama), or a procedural sky from `top`, `horizon`, `bottom`, a sun disk (`sun_size`, `sun_color`, placed by the scene's sun) and `clouds`. `rotation`, `brightness`, `tint`, `reflections` (see [Reflections](#reflections-of-the-sky)). Replaces the gradient of `Environment3D`; fog still applies to the scene. |
 | `PostProcess3D` | Grades the finished picture of the 3D world (see [Post-processing](#post-processing)). Off unless a scene has one. |
 
 ## Terrain and sky
@@ -84,6 +84,21 @@ Keep characters on the ground with `terrain.height_at(x, z)`. Paint roads at sta
 MeshRenderer3D { mesh = "sphere"  color = [230, 190, 90]  pbr = true  metallic = 1  roughness = 0.3 }
 MeshRenderer3D { mesh = "cube"  pbr = true  normal_map = @asset("d3a10020")  uv_scale = [3, 1.5] }
 ```
+
+## Reflections of the sky
+
+```
+node Sky { Skybox3D { clouds = 0.5  reflections = 1 } }
+node Ball { MeshRenderer3D { mesh = "sphere"  pbr = true  metallic = 1  roughness = 0.2 } }
+```
+
+With `Skybox3D.reflections` above 0, PBR meshes and skinned models mirror the sky: sharp at `roughness` 0, blurrier as it rises. 1 is as bright as the sky itself, 0 (the default) keeps the plain two-color ambient. Metals gain the most, they have no color of their own without it.
+
+- Only the sky is mirrored, not the other objects. Indoors, or under a roof, lower it: the sky shines in there too.
+- The part below the horizon shows the sky's `bottom` color. Set it close to the color of your ground.
+- Cel-shaded meshes (`pbr = false`) and terrains do not change.
+- The sky is blurred once, when its picture changes. A painted sky changes with the sun's direction, and painting it takes far longer than the blur, so do not turn the sun every frame: a step now and then is enough.
+- The editor's scene view shows no reflections, as it shows no real shadows.
 
 ## Linear light
 

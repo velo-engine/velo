@@ -33,6 +33,7 @@ mut:
 	time  f32
 	// The sun's shadow map of this frame (see prepare): set when it was rendered, read by setup_fs.
 	shadow_on     bool
+	reflect_on bool // the sky atlas holds this scene's sky (see reflection.v)
 	shadow_vp     core.Mat4 // world -> shadow map (u, v, depth 0..1)
 	shadow_params [4]f32    // strength, depth bias, normal offset (meters), 1 / map size
 	sky           &Skybox3D = unsafe { nil } // the first active Skybox3D of this frame
@@ -176,6 +177,7 @@ pub:
 pub fn (mut r Renderer3D) prepare(scene &core.Scene, width int, height int) {
 	r.post_on = false
 	r.shadow_on = false
+	r.reflect_on = false
 	r.gathered = unsafe { nil }
 	if scene == unsafe { nil } || width <= 0 || height <= 0 {
 		return
@@ -183,6 +185,7 @@ pub fn (mut r Renderer3D) prepare(scene &core.Scene, width int, height int) {
 	r.gather(scene)
 	r.gathered = unsafe { scene }
 	r.render_shadow_map(width, height)
+	r.render_sky_map()
 	r.render_scene_target(scene, width, height)
 }
 
@@ -686,6 +689,10 @@ fn (mut r Renderer3D) setup_fs(env Environment3D, sun DirectionalLight3D, has_su
 	r.set_fs(fs_camera, [eye.x, eye.y, eye.z, env.fog_density]!)
 	fog := r.rgba(env.fog_color, 1)
 	r.set_fs(fs_fog, [fog[0], fog[1], fog[2], 0]!)
+	if r.reflect_on {
+		m := r.rgba(r.sky.tint, (if r.sky.brightness > 0 { r.sky.brightness } else { f32(1) }) * r.sky.reflections)
+		r.set_fs(fs_reflect, [m[0], m[1], m[2], r.sky.rotation / 360]!)
+	}
 	if r.shadow_on {
 		r.set_fs(fs_shadow, r.shadow_params)
 		for i in 0 .. 16 {
@@ -806,6 +813,9 @@ fn (mut r Renderer3D) set_material(pbr bool, metallic f32, roughness f32, has_no
 	}
 	if receive {
 		flags |= mat_receive
+	}
+	if pbr && r.reflect_on {
+		flags |= mat_reflect
 	}
 	r.set_fs(fs_material, [metallic, roughness, f32(flags), normal_strength]!)
 }
@@ -942,6 +952,7 @@ fn (mut r Renderer3D) draw_gpu_mesh(gm GpuMesh, img gfx.Image, maps Maps, world 
 	b.fs.images[1] = maps.nrm
 	b.fs.images[2] = maps.mr
 	b.fs.images[3] = if r.shadow_on { r.gpu.shadow.img } else { r.gpu.white }
+	b.fs.images[4] = if r.reflect_on { r.gpu.sky_map.img } else { r.gpu.white }
 	b.fs.samplers[0] = r.gpu.smp
 	b.fs.samplers[1] = r.gpu.smp_near
 	gfx.apply_bindings(&b)
@@ -1178,15 +1189,8 @@ fn (t &Terrain3D) layers_sig() int {
 
 // draw_sky: the Skybox3D as a big sphere around the eye, unlit and unfogged, behind everything.
 fn (mut r Renderer3D) draw_sky(toward_sun core.Vec3) {
-	mut sky := r.sky
-	mut img := r.texture_image(sky.texture) or {
-		px, w, h := sky.procedural_pixels(toward_sun)
-		r.gpu.versioned_texture('sky:${voidptr(sky)}', sky.version, 1, px, w, h)
-	}
-	if !sky.texture.is_set() {
-		px, w, h := sky.procedural_pixels(toward_sun)
-		img = r.gpu.versioned_texture('sky:${voidptr(sky)}', sky.version, 1, px, w, h)
-	}
+	sky := r.sky
+	img := r.sky_image(toward_sun)
 	key := 'prim:skysphere'
 	mut md := model3d.MeshData{}
 	if key !in r.gpu.meshes {

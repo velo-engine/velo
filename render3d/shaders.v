@@ -38,7 +38,8 @@ const fs_points = 9 // 2 slots per light: xyz position + range, rgb color * inte
 const fs_material = 9 + 2 * max_point_lights // x metallic, y roughness, z flags (see mat_*), w normal map strength
 const fs_shadow = fs_material + 1 // x strength (0 = no shadows), y depth bias, z normal offset (world), w 1 / map size
 const fs_shadow_vp = fs_shadow + 1 // 4 slots: world -> shadow map u, v, depth (0..1)
-const fs_slots = fs_shadow_vp + 4
+const fs_reflect = fs_shadow_vp + 4 // rgb what the reflected sky is multiplied by, w its turn around y (0..1)
+const fs_slots = fs_reflect + 1
 
 // fs_material flags
 const mat_pbr = 1
@@ -46,6 +47,7 @@ const mat_normal_map = 2
 const mat_mr_map = 4
 const mat_receive = 8
 const mat_splat = 16 // terrain: the base texture is a splat map, the normal-map slot a 2x2 atlas of 4 layers
+const mat_reflect = 32 // mirrors the sky (see reflection.v)
 
 enum Lang {
 	glsl410
@@ -257,7 +259,7 @@ vec3 to_display(vec3 c) {
 }
 '
 
-const light_funcs = color_funcs + '
+const light_funcs = color_funcs + sky_map_funcs + '
 vec3 pbr_brdf(vec3 n, vec3 v, vec3 l, vec3 albedo, float metal, float rough, vec3 f0, vec3 radiance) {
 	float ndl = max(dot(n, l), 0.0);
 	float ndv = max(dot(n, v), 0.0001);
@@ -282,7 +284,8 @@ const atlas_inner = '${f32(terrain_cell - 2 * terrain_pad) / f32(2 * terrain_cel
 const atlas_pad = '${f32(terrain_pad) / f32(2 * terrain_cell):.6f}'
 
 // the lighting, shared by both languages (P = fs params array, T = sampled texel, W = world position, N = normal,
-// UV = texture coordinates, INST_TINT = the instance's color; TEX_N / TEX_MR / TEX_SH sample the normal, metallic-roughness and shadow images)
+// UV = texture coordinates, INST_TINT = the instance's color; TEX_N / TEX_MR / TEX_SH / TEX_SKY sample the normal,
+// metallic-roughness and shadow images and the sky atlas)
 const light_body = '
 		vec4 tx = T;
 		int mflags = int(P[${fs_material}].z + 0.5);
@@ -392,8 +395,25 @@ const light_body = '
 				}
 				float ndv = max(dot(n, v), 0.0001);
 				vec3 fr = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
-				vec3 env = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, reflect(-v, n).y * 0.5 + 0.5);
-				vec3 ambient = amb * 0.72 * albedo * (1.0 - metal) * (vec3(1.0) - fr) + env * 0.72 * fr * (1.0 - rough * 0.65);
+				vec3 ambient = amb * 0.72 * albedo * (1.0 - metal) * (vec3(1.0) - fr);
+				if ((flags & ${mat_reflect}) != 0) {
+					vec2 su = sky_uv(reflect(-v, n));
+					su.x = fract(su.x - P[${fs_reflect}].w);
+					float sl = rough * 4.0;
+					vec2 s0 = sky_place(su, floor(sl));
+					vec2 s1 = sky_place(su, min(floor(sl) + 1.0, 4.0));
+					vec3 sky = mix(TEX_SKY(s0).rgb, TEX_SKY(s1).rgb, fract(sl));
+					if (space > 0.5) {
+						sky = to_linear(sky);
+					}
+					// how much of it a surface of this roughness gives back at this angle (fit by Karis)
+					vec4 k = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+					float kk = min(k.x * k.x, exp2(-9.28 * ndv)) * k.x + k.y;
+					ambient += sky * P[${fs_reflect}].rgb * (f0 * (-1.04 * kk + k.z) + vec3(1.04 * kk + k.w));
+				} else {
+					vec3 env = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, reflect(-v, n).y * 0.5 + 0.5);
+					ambient += env * 0.72 * fr * (1.0 - rough * 0.65);
+				}
 				col = lo + ambient + P[${fs_emissive}].rgb + vec3(rim);
 			} else {
 				// Toon/cel lighting: wrapped diffuse is quantized into a few clean value bands.
@@ -444,7 +464,7 @@ const light_body = '
 
 fn msl_glue(src string) string {
 	return src.replace('vec2', 'float2').replace('vec3', 'float3').replace('vec4', 'float4').replace('mat4',
-		'float4x4').replace('inversesqrt', 'rsqrt').replace('dFdx', 'dfdx').replace('dFdy', 'dfdy')
+		'float4x4').replace('inversesqrt', 'rsqrt').replace('dFdx', 'dfdx').replace('dFdy', 'dfdy').replace('ATAN2(', 'atan2(')
 }
 
 fn mesh_fs(lang Lang, inst bool) string {
@@ -457,7 +477,8 @@ fn mesh_fs(lang Lang, inst bool) string {
 			'ntex.sample(smp, lf + vec2(0.0, 0.5), gradient2d(gx, gy))').replace('TEX_NG(lf + vec2(0.5, 0.5), gx, gy)',
 			'ntex.sample(smp, lf + vec2(0.5, 0.5), gradient2d(gx, gy))').replace('TEX_NG(lf, gx, gy)',
 			'ntex.sample(smp, lf, gradient2d(gx, gy))').replace('TEX_N(', 'ntex.sample(smp, ').replace('TEX_MR(',
-			'mtex.sample(smp, ').replace('TEX_SH(', 'stex.sample(ssmp, ')).replace('sample(ssmp, so)',
+			'mtex.sample(smp, ').replace('TEX_SH(', 'stex.sample(ssmp, ').replace('TEX_SKY(s0)',
+			'etex.sample(smp, s0, level(0))').replace('TEX_SKY(s1)', 'etex.sample(smp, s1, level(0))')).replace('sample(ssmp, so)',
 			'sample(ssmp, so, level(0))')
 		return '#include <metal_stdlib>
 using namespace metal;
@@ -469,7 +490,7 @@ struct fs_in {
 ${tint_in}
 };
 ${funcs}
-fragment float4 main0(fs_in in [[stage_in]], constant params& u [[buffer(0)]], texture2d<float> tex [[texture(0)]], texture2d<float> ntex [[texture(1)]], texture2d<float> mtex [[texture(2)]], texture2d<float> stex [[texture(3)]], sampler smp [[sampler(0)]], sampler ssmp [[sampler(1)]]) {
+fragment float4 main0(fs_in in [[stage_in]], constant params& u [[buffer(0)]], texture2d<float> tex [[texture(0)]], texture2d<float> ntex [[texture(1)]], texture2d<float> mtex [[texture(2)]], texture2d<float> stex [[texture(3)]], texture2d<float> etex [[texture(4)]], sampler smp [[sampler(0)]], sampler ssmp [[sampler(1)]]) {
 	float3 W = in.world;
 	float3 N = in.normal;
 	float2 UV = in.uv * u.p[${fs_uv}].xy + u.p[${fs_uv}].zw;
@@ -483,19 +504,22 @@ ${body}
 	body := light_body.replace('INST_TINT', if inst { 'v_tint' } else { 'vec4(1.0)' }).replace('P[',
 		'fs_params[').replace('TEX_NG(', 'textureGrad(nrm_smp, ').replace('TEX_N(',
 		'texture(nrm_smp, ').replace('TEX_MR(',
-		'texture(mr_smp, ').replace('TEX_SH(', 'texture(shadow_smp, ')
+		'texture(mr_smp, ').replace('TEX_SH(', 'texture(shadow_smp, ').replace('TEX_SKY(s0)',
+		'textureLod(sky_smp, s0, 0.0)').replace('TEX_SKY(s1)', 'textureLod(sky_smp, s1, 0.0)')
 	return glsl_header(lang) +
 		'uniform vec4 fs_params[${fs_slots}];
 uniform sampler2D tex_smp;
 uniform sampler2D nrm_smp;
 uniform sampler2D mr_smp;
 uniform sampler2D shadow_smp;
+uniform sampler2D sky_smp;
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
 ${tint_in}
 layout(location = 0) out vec4 frag_color;
-${light_funcs}
+${light_funcs.replace('ATAN2(',
+		'atan(')}
 void main() {
 	vec3 W = v_world;
 	vec3 N = v_normal;

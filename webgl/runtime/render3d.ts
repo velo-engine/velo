@@ -198,6 +198,128 @@ export class Environment3D extends core.Component {
 	linear_light = false // calculate with amounts of light instead of screen colors
 }
 
+// ---------- Skybox (render3d/terrain.v) ----------
+
+// Skybox3D — the background of the 3D world: an equirectangular panorama image (`texture`, 2:1) or a sky painted from
+// colors, with a sun disk and soft clouds. `reflections` mirrors it in PBR meshes.
+export class Skybox3D extends core.Component {
+	static __vname = 'render3d.Skybox3D'
+	static __fields: FieldSpec[] = [
+		{ name: 'texture', type: 'asset:texture' },
+		{ name: 'top', type: 'Color' },
+		{ name: 'horizon', type: 'Color' },
+		{ name: 'bottom', type: 'Color' },
+		{ name: 'sun_size', type: 'f32' },
+		{ name: 'sun_color', type: 'Color' },
+		{ name: 'clouds', type: 'f32' },
+		{ name: 'cloud_color', type: 'Color' },
+		{ name: 'seed', type: 'int' },
+		{ name: 'rotation', type: 'f32' },
+		{ name: 'brightness', type: 'f32' },
+		{ name: 'tint', type: 'Color' },
+		{ name: 'reflections', type: 'f32' },
+	]
+	texture = new assets.AssetRef('', assets.Texture)
+	top = rgba(62, 124, 214, 255)
+	horizon = rgba(196, 222, 246, 255)
+	bottom = rgba(120, 132, 140, 255)
+	sun_size = 0.035 // radians, 0 = no sun
+	sun_color = rgba(255, 246, 220, 255)
+	clouds = 0.45 // 0..1 cover (painted sky only)
+	cloud_color = rgba(255, 255, 255, 255)
+	seed = 3
+	rotation = 0 // degrees around y
+	brightness = 1
+	tint = core.white.clone()
+	reflections = 0 // how strongly PBR meshes mirror the sky, 1 = as bright as it is, 0 = off
+
+	// painted_signature: what the painted sky depends on.
+	painted_signature(sun: Vec3): string {
+		const c = [this.top, this.horizon, this.bottom, this.sun_color, this.cloud_color].map(pack_color)
+		return [...c, this.sun_size, this.clouds, this.seed, sun.x, sun.y, sun.z].join()
+	}
+
+	// procedural_pixels: the painted sky as a 512x256 equirectangular image, for the direction toward the sun.
+	procedural_pixels(sun: Vec3): Uint8Array {
+		const w = 512
+		const h = 256
+		const px = new Uint8Array(w * h * 4)
+		const sd = sun.normalized()
+		const rgb = (c: Color) => [c.r / 255, c.g / 255, c.b / 255]
+		const [top, horizon, bottom, sun_color, cloud_color] = [this.top, this.horizon, this.bottom, this.sun_color, this.cloud_color].map(rgb)
+		const c = [0, 0, 0]
+		for (let y = 0; y < h; y++) {
+			const phi = ((y + 0.5) / h) * Math.PI
+			const dy = Math.cos(phi)
+			const far = dy >= 0 ? top : bottom
+			const k = Math.pow(Math.abs(dy), dy >= 0 ? 0.55 : 0.4)
+			for (let x = 0; x < w; x++) {
+				const th = ((x + 0.5) / w) * 2 * Math.PI
+				const dx = Math.sin(phi) * Math.sin(th)
+				const dz = Math.sin(phi) * Math.cos(th)
+				for (let i = 0; i < 3; i++) c[i] = horizon[i] + (far[i] - horizon[i]) * k
+				// clouds: noise on a plane above the eye, thinning toward the horizon
+				if (this.clouds > 0 && dy > 0.02) {
+					const cx = (dx / dy) * 2.2
+					const cz = (dz / dy) * 2.2
+					let sum = 0
+					let amp = 0.5
+					let f = 1
+					for (let o = 0; o < 5; o++) {
+						sum += amp * value_noise(cx * f, cz * f, this.seed + o * 17)
+						amp *= 0.5
+						f *= 2.1
+					}
+					const cover = smooth01((sum - (1 - this.clouds) * 0.85) / 0.18) * smooth01((dy - 0.02) / 0.25) * 0.9
+					const shade = 0.86 + 0.14 * smooth01(sum * 1.4 - 0.2)
+					for (let i = 0; i < 3; i++) c[i] += (cloud_color[i] * shade - c[i]) * cover
+				}
+				// sun disk and glow
+				if (this.sun_size > 0) {
+					const ang = Math.acos(Math.min(1, Math.max(-1, dx * sd.x + dy * sd.y + dz * sd.z)))
+					const glow = Math.exp(-ang / (this.sun_size * 4)) * 0.45
+					const disk = smooth01((this.sun_size - ang) / (this.sun_size * 0.25))
+					for (let i = 0; i < 3; i++) {
+						c[i] += sun_color[i] * glow
+						c[i] += (sun_color[i] - c[i]) * disk
+					}
+				}
+				const o = (y * w + x) * 4
+				for (let i = 0; i < 3; i++) px[o + i] = Math.trunc(Math.min(255, Math.max(0, c[i] * 255)))
+				px[o + 3] = 255
+			}
+		}
+		return px
+	}
+}
+
+function smooth01(x: number): number {
+	const v = Math.min(1, Math.max(0, x))
+	return v * v * (3 - 2 * v)
+}
+
+function hash_noise(x: number, z: number, seed: number): number {
+	let h = (Math.imul(x, 374761393) + Math.imul(z, 668265263) + Math.imul(seed, 2246822519)) >>> 0
+	h = Math.imul(h ^ (h >>> 13), 1274126177) >>> 0
+	h = (h ^ (h >>> 16)) >>> 0
+	return (h & 0xffffff) / 0xffffff
+}
+
+// value_noise: smooth 2D value noise, 0..1.
+export function value_noise(x: number, z: number, seed: number): number {
+	const xi = Math.floor(x)
+	const zi = Math.floor(z)
+	const fx = x - xi
+	const fz = z - zi
+	const ux = fx * fx * (3 - 2 * fx)
+	const uz = fz * fz * (3 - 2 * fz)
+	const a = hash_noise(xi, zi, seed)
+	const b = hash_noise(xi + 1, zi, seed)
+	const c = hash_noise(xi, zi + 1, seed)
+	const d = hash_noise(xi + 1, zi + 1, seed)
+	return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz
+}
+
 // ---------- Mesh renderer ----------
 
 // MeshRenderer3D — draws a built-in shape or a model (rigid, rest pose) at the node's Transform3D.
@@ -888,13 +1010,15 @@ const fs_points = 9 // 2 slots per light: xyz position + range, rgb color * inte
 const fs_material = 9 + 2 * max_point_lights // x metallic, y roughness, z flags (see mat_*), w normal map strength
 const fs_shadow = fs_material + 1 // x strength (0 = no shadows), y depth bias, z normal offset (world), w 1 / map size
 const fs_shadow_vp = fs_shadow + 1 // 4 slots: world -> shadow map u, v, depth (0..1)
-const fs_slots = fs_shadow_vp + 4
+const fs_reflect = fs_shadow_vp + 4 // rgb what the reflected sky is multiplied by, w its turn around y (0..1)
+const fs_slots = fs_reflect + 1
 
 // fs_material flags
 const mat_pbr = 1
 const mat_normal_map = 2
 const mat_mr_map = 4
 const mat_receive = 8
+const mat_reflect = 32 // mirrors the sky (see sky_blur_fs)
 
 const glsl_header = '#version 300 es\nprecision highp float;\nprecision highp int;\n'
 
@@ -999,7 +1123,87 @@ ${model}
 }
 
 // the shading functions. Material flags are tested with float math (GLSL ES 1.0 has no integer bit operations).
-const light_funcs = color_funcs + `
+// Reflections of the sky (render3d/reflection.v): the sky is blurred once into an atlas for five roughness values. The
+// upper half holds the sharp sky, then come four strips for roughness 0.25, 0.5, 0.75 and 1.
+const sky_atlas_size = 512
+const sky_small_w = 128
+const sky_small_h = 64
+
+// sky_map_funcs: directions <-> places in an equirectangular image, as model3d.sphere has them.
+const sky_map_funcs = `
+vec3 sky_dir(vec2 e) {
+	float phi = e.y * 3.14159265;
+	float th = e.x * 6.2831853;
+	return vec3(sin(phi) * sin(th), cos(phi), sin(phi) * cos(th));
+}
+
+vec2 sky_uv(vec3 d) {
+	// straight up and down have no angle: any will do, but not 0/0
+	float th = atan(d.x, abs(d.z) < 0.00001 ? 0.00001 : d.z);
+	return vec2(fract(th / 6.2831853), acos(clamp(d.y, -1.0, 1.0)) / 3.14159265);
+}
+
+// sky_place: where the atlas holds the sky of a level (0 = sharp .. 4 = roughness 1). Half a texel stays free at the
+// edges of a strip, or its neighbor would shine through.
+vec2 sky_place(vec2 e, float level) {
+	float size = level < 0.5 ? 0.5 : 0.125;
+	float start = level < 0.5 ? 0.0 : 0.375 + level * 0.125;
+	float pad = 0.5 / ${sky_atlas_size}.0;
+	return vec2(e.x, start + clamp(e.y * size, pad, size - pad));
+}
+`
+
+const sky_blur_fs =
+	glsl_header +
+	`uniform vec4 fs_params[1];
+uniform sampler2D tex_smp;
+uniform sampler2D small_smp;
+in vec2 v_uv;
+in vec4 v_color;
+layout(location = 0) out vec4 frag_color;
+${color_funcs}
+${sky_map_funcs}
+void main() {
+	vec2 UV = v_uv;
+	float level = fs_params[0].x > 0.5 || UV.y < 0.5 ? 0.0 : floor((UV.y - 0.5) * 8.0) + 1.0;
+	vec3 sum = vec3(0.0);
+	if (fs_params[0].x > 0.5) {
+		for (int i = 0; i < 16; i++) {
+			float ix = floor(mod(float(i), 4.0));
+			float iy = floor(float(i) / 4.0);
+			vec2 at = UV + (vec2(ix, iy) - 1.5) * 0.25 / vec2(${sky_small_w}.0, ${sky_small_h}.0);
+			sum += to_linear(texture(tex_smp, at).rgb) / 16.0;
+		}
+	} else if (level < 0.5) {
+		sum = to_linear(texture(tex_smp, vec2(UV.x, UV.y * 2.0)).rgb);
+	} else {
+		vec3 n = sky_dir(vec2(UV.x, fract((UV.y - 0.5) * 8.0)));
+		vec3 side = normalize(cross(abs(n.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0), n));
+		vec3 up = cross(n, side);
+		float a = level * 0.25;
+		a = a * a;
+		float total = 0.0;
+		// the directions a surface of this roughness mirrors (GGX), on a spiral
+		for (int i = 0; i < 64; i++) {
+			float x = (float(i) + 0.5) / 64.0;
+			float turn = float(i) * 2.39996323;
+			float ct = sqrt((1.0 - x) / (1.0 + (a * a - 1.0) * x));
+			float st = sqrt(max(1.0 - ct * ct, 0.0));
+			vec3 h = side * (st * cos(turn)) + up * (st * sin(turn)) + n * ct;
+			float share = 2.0 * ct * ct - 1.0;
+			if (share > 0.0) {
+				sum += to_linear(texture(small_smp, sky_uv(h * (2.0 * ct) - n)).rgb) * share;
+				total += share;
+			}
+		}
+		sum /= total;
+	}
+	vec4 res = vec4(to_display(sum), 1.0);
+	frag_color = res;
+}
+`
+
+const light_funcs = color_funcs + sky_map_funcs + `
 bool has_flag(float flags, float bit) {
 	return mod(floor((flags + 0.5) / bit), 2.0) > 0.5;
 }
@@ -1102,8 +1306,25 @@ const light_body = `
 			}
 			float ndv = max(dot(n, v), 0.0001);
 			vec3 fr = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(1.0 - ndv, 5.0);
-			vec3 env = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, reflect(-v, n).y * 0.5 + 0.5);
-			vec3 ambient = amb * 0.72 * albedo * (1.0 - metal) * (vec3(1.0) - fr) + env * 0.72 * fr * (1.0 - rough * 0.65);
+			vec3 ambient = amb * 0.72 * albedo * (1.0 - metal) * (vec3(1.0) - fr);
+			if (has_flag(flags, ${mat_reflect}.0)) {
+				vec2 su = sky_uv(reflect(-v, n));
+				su.x = fract(su.x - P[${fs_reflect}].w);
+				float sl = rough * 4.0;
+				vec2 s0 = sky_place(su, floor(sl));
+				vec2 s1 = sky_place(su, min(floor(sl) + 1.0, 4.0));
+				vec3 sky = mix(texture(sky_smp, s0).rgb, texture(sky_smp, s1).rgb, fract(sl));
+				if (space > 0.5) {
+					sky = to_linear(sky);
+				}
+				// how much of it a surface of this roughness gives back at this angle (fit by Karis)
+				vec4 k = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+				float kk = min(k.x * k.x, exp2(-9.28 * ndv)) * k.x + k.y;
+				ambient += sky * P[${fs_reflect}].rgb * (f0 * (-1.04 * kk + k.z) + vec3(1.04 * kk + k.w));
+			} else {
+				vec3 env = mix(P[${fs_ground}].rgb, P[${fs_sky}].rgb, reflect(-v, n).y * 0.5 + 0.5);
+				ambient += env * 0.72 * fr * (1.0 - rough * 0.65);
+			}
 			col = lo + ambient + P[${fs_emissive}].rgb + vec3(rim);
 		} else {
 			// toon/cel lighting: wrapped diffuse is quantized into a few clean value bands
@@ -1159,6 +1380,7 @@ uniform sampler2D tex_smp;
 uniform sampler2D nrm_smp;
 uniform sampler2D mr_smp;
 uniform sampler2D shadow_smp;
+uniform sampler2D sky_smp;
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
@@ -1490,6 +1712,15 @@ interface SceneTarget {
 	bloom: BloomLevel[] // from large to small, made when a PostProcess3D first wants it
 }
 
+// SkyMap — the atlas of the blurred sky, and the sky image it was made from.
+interface SkyMap {
+	prog: Program
+	atlas: BloomLevel
+	small: BloomLevel
+	source: WebGLTexture | null
+}
+
+// BloomLevel — a texture and what it takes to draw into it.
 interface BloomLevel {
 	w: number
 	h: number
@@ -1520,6 +1751,9 @@ class Gpu {
 	post_prog: Program | null = null // PostProcess3D, made when a scene first uses one
 	bloom_prog: Program | null = null
 	bloom_failed = false
+	sky_map: SkyMap | null = null
+	sky_map_failed = false
+	painted_sky: { sig: string; tex: WebGLTexture } | null = null
 	post_failed = false
 	target_failed = false
 	scene: SceneTarget | null = null
@@ -1613,6 +1847,8 @@ class Gpu {
 		gl.uniform1i(gl.getUniformLocation(prog, 'nrm_smp'), 1)
 		gl.uniform1i(gl.getUniformLocation(prog, 'mr_smp'), 2)
 		gl.uniform1i(gl.getUniformLocation(prog, 'shadow_smp'), 3)
+		gl.uniform1i(gl.getUniformLocation(prog, 'sky_smp'), 4)
+		gl.uniform1i(gl.getUniformLocation(prog, 'small_smp'), 1)
 		gl.uniform1i(gl.getUniformLocation(prog, 'bloom_smp'), 1) // the post shader has no normal map
 		return { prog, vs_params: gl.getUniformLocation(prog, 'vs_params'), fs_params: gl.getUniformLocation(prog, 'fs_params') }
 	}
@@ -1732,6 +1968,36 @@ class Gpu {
 		return tex
 	}
 
+	// color_target: a texture with its framebuffer, which stays bound.
+	color_target(w: number, h: number, float: boolean): BloomLevel {
+		const gl = this.gl
+		const l: BloomLevel = { w, h, tex: this.target_texture(w, h, float), fb: gl.createFramebuffer()! }
+		gl.bindFramebuffer(gl.FRAMEBUFFER, l.fb)
+		gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, l.tex, 0)
+		return l
+	}
+
+	// ensure_sky_map makes the shader and the textures for Skybox3D.reflections. null when the browser cannot: no
+	// reflections then. It changes the bound framebuffer.
+	ensure_sky_map(): SkyMap | null {
+		if (this.sky_map !== null || this.sky_map_failed) return this.sky_map
+		const gl = this.gl
+		try {
+			const prog = this.program(billboard_vs, sky_blur_fs, ['position', 'uv', 'color'], 'sky blur')
+			const make = (w: number, h: number) => {
+				const l = this.color_target(w, h, false)
+				gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT) // the sky goes around
+				if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('no texture for Skybox3D.reflections')
+				return l
+			}
+			this.sky_map = { prog, atlas: make(sky_atlas_size, sky_atlas_size), small: make(sky_small_w, sky_small_h), source: null }
+		} catch (e) {
+			console.error(`[render3d] ${V.as_error(e).message}`)
+			this.sky_map_failed = true
+		}
+		return this.sky_map
+	}
+
 	// ensure_bloom makes the bloom shader and the chain of textures of a scene target. false when the browser cannot:
 	// no glow then. It changes the bound framebuffer.
 	ensure_bloom(t: SceneTarget): boolean {
@@ -1741,10 +2007,8 @@ class Gpu {
 		try {
 			if (this.bloom_prog === null) this.bloom_prog = this.program(billboard_vs, bloom_fs, ['position', 'uv', 'color'], 'bloom')
 			for (const [w, h] of bloom_sizes(t.w, t.h)) {
-				const l: BloomLevel = { w, h, tex: this.target_texture(w, h, t.float), fb: gl.createFramebuffer()! }
+				const l = this.color_target(w, h, t.float)
 				t.bloom.push(l)
-				gl.bindFramebuffer(gl.FRAMEBUFFER, l.fb)
-				gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, l.tex, 0)
 				if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw new Error('no textures for PostProcess3D.bloom')
 			}
 		} catch (e) {
@@ -2058,6 +2322,10 @@ class Lights {
 	points: LightPoint[] = []
 }
 
+function toward_sun(fr: Lights): Vec3 {
+	return fr.sun.direction.normalized().neg()
+}
+
 // ---------- Culling (render3d/culling.v) ----------
 
 // frustum_of: the planes (a, b, c, d) of a view-projection matrix, inside where a*x + b*y + c*z + d >= 0.
@@ -2302,6 +2570,8 @@ export class Renderer3D {
 	vp = Mat4.identity()
 	cam: Camera3D | null = null
 	post: PostProcess3D | null = null // the first active PostProcess3D of this frame
+	sky: Skybox3D | null = null
+	reflect_on = false // the sky atlas holds this scene's sky
 	right = new Vec3()
 	up = new Vec3()
 	time = 0
@@ -2338,6 +2608,7 @@ export class Renderer3D {
 		this.items.length = 0
 		this.cam = null
 		this.post = null
+		this.sky = null
 		const fr = new Lights()
 		this.collect(scene.root, Mat4.identity(), fr)
 		const cam = this.cam as Camera3D | null
@@ -2359,6 +2630,7 @@ export class Renderer3D {
 		} catch (e) {
 			console.error(`[render3d] shadow map: ${V.as_error(e).message}`)
 		}
+		this.render_sky_map(fr)
 		// the shadow casters are drawn: now drop what the camera does not see
 		this.culled = 0
 		this.lights = fr.points
@@ -2408,7 +2680,10 @@ export class Renderer3D {
 			const runs = this.runs_of(solid, false)
 			this.instanced = runs.reduce((n, r) => n + (r.count > 1 ? r.count : 0), 0)
 			for (const run of runs) this.draw_item(solid[run.first], run)
-			if (this.clear_to_fog) this.draw_background(fr.env)
+			if (this.clear_to_fog) {
+				if (this.sky !== null) this.draw_sky(this.sky, toward_sun(fr))
+				else this.draw_background(fr.env)
+			}
 			this.bb.clear()
 			this.order.length = 0
 			for (const it of this.items) this.add_shadow(it)
@@ -2720,6 +2995,8 @@ export class Renderer3D {
 				if (this.cam === null) this.cam = c
 			} else if (c instanceof PostProcess3D) {
 				if (this.post === null) this.post = c
+			} else if (c instanceof Skybox3D) {
+				if (this.sky === null) this.sky = c
 			} else if (c instanceof MeshRenderer3D) {
 				this.add_item('mesh', blend_from(c.blend), n, c, world)
 			} else if (c instanceof SkinnedModel3D) {
@@ -2780,6 +3057,15 @@ export class Renderer3D {
 		this.set_fs(fs_camera, eye.x, eye.y, eye.z, env.fog_density)
 		this.set_fs_color(fs_fog, env.fog_color, 1)
 		this.fs[fs_fog * 4 + 3] = 0
+		const gl = this.gpu!.gl
+		gl.activeTexture(gl.TEXTURE4)
+		gl.bindTexture(gl.TEXTURE_2D, this.reflect_on ? this.gpu!.sky_map!.atlas.tex : this.gpu!.white)
+		gl.activeTexture(gl.TEXTURE0)
+		if (this.reflect_on) {
+			const sky = this.sky!
+			const m = this.rgb(sky.tint, (sky.brightness > 0 ? sky.brightness : 1) * sky.reflections)
+			this.set_fs(fs_reflect, m[0], m[1], m[2], sky.rotation / 360)
+		}
 		if (this.shadow_on) {
 			const sp = this.shadow_params
 			this.set_fs(fs_shadow, sp[0], sp[1], sp[2], sp[3])
@@ -2819,6 +3105,76 @@ export class Renderer3D {
 		this.draw_bb_vertices(verts, this.gpu!.white!, 'opaque', Mat4.identity())
 	}
 
+	// sky_image: the picture of the Skybox3D, its texture or the painted sky.
+	sky_image(sky: Skybox3D, sun: Vec3): WebGLTexture {
+		const img = this.texture_image(sky.texture)
+		if (img !== null) return img
+		const gpu = this.gpu!
+		const gl = gpu.gl
+		const sig = sky.painted_signature(sun)
+		if (gpu.painted_sky !== null) {
+			if (gpu.painted_sky.sig === sig) return gpu.painted_sky.tex
+			gl.deleteTexture(gpu.painted_sky.tex)
+		}
+		const tex = gpu.make_texture(sky.procedural_pixels(sun), 512, 256, true)
+		gl.bindTexture(gl.TEXTURE_2D, tex)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+		gpu.painted_sky = { sig, tex }
+		return tex
+	}
+
+	// draw_sky: the Skybox3D as a big sphere around the eye, unlit and unfogged, behind everything.
+	draw_sky(sky: Skybox3D, sun: Vec3) {
+		const gpu = this.gpu!
+		const cam = this.cam!
+		const key = 'prim:skysphere'
+		const gm = gpu.meshes.get(key) ?? gpu.mesh_for(key, model3d.sphere(1, 48, 24))
+		if (!gm) return
+		const radius = cam.far * 0.9
+		const world = Mat4.trs(cam.eye, Quat.yaw(sky.rotation), new Vec3(radius, radius, radius))
+		this.set_fs_color(fs_tint, sky.tint, sky.brightness > 0 ? sky.brightness : 1)
+		this.set_fs(fs_emissive, 0, 0, 0, 0)
+		this.set_fs(fs_uv, 1, 1, 0, 0)
+		this.set_fs(fs_material, 0, 1, 0, 0)
+		this.fs[fs_fog * 4 + 3] = 1 // unlit: no light, no fog
+		this.draw_gpu_mesh(gm, this.sky_image(sky, sun), null, null, world, 'opaque', false, null)
+		this.fs[fs_fog * 4 + 3] = 0
+	}
+
+	// render_sky_map blurs the sky for the reflections, when it is not the one in the atlas already.
+	render_sky_map(fr: Lights) {
+		this.reflect_on = false
+		const sky = this.sky
+		if (sky === null || sky.reflections <= 0) return
+		const gpu = this.gpu!
+		const gl = gpu.gl
+		const prev = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
+		const map = gpu.ensure_sky_map()
+		if (map !== null) {
+			const img = this.sky_image(sky, toward_sun(fr))
+			if (map.source !== img) {
+				gl.disable(gl.SCISSOR_TEST)
+				gl.disable(gl.DEPTH_TEST)
+				gl.colorMask(true, true, true, true)
+				const pass = (to: BloomLevel, small: WebGLTexture, make_small: number) => {
+					gl.bindFramebuffer(gl.FRAMEBUFFER, to.fb)
+					gl.viewport(0, 0, to.w, to.h)
+					gl.useProgram(map.prog.prog)
+					gl.uniform4f(map.prog.fs_params, make_small, 0, 0, 0)
+					gl.activeTexture(gl.TEXTURE1)
+					gl.bindTexture(gl.TEXTURE_2D, small)
+					gl.activeTexture(gl.TEXTURE0)
+					this.draw_bb_vertices(screen_quad, img, 'opaque', Mat4.identity(), map.prog)
+				}
+				pass(map.small, gpu.white!, 1)
+				pass(map.atlas, map.small.tex, 0)
+				map.source = img
+			}
+			this.reflect_on = true
+		}
+		gl.bindFramebuffer(gl.FRAMEBUFFER, prev)
+	}
+
 	// ---------- Meshes ----------
 
 	// draw_item draws one item, or the whole run it is the first of.
@@ -2850,6 +3206,7 @@ export class Renderer3D {
 		if (has_normal) flags |= mat_normal_map
 		if (has_mr && pbr) flags |= mat_mr_map
 		if (receive) flags |= mat_receive
+		if (pbr && this.reflect_on) flags |= mat_reflect
 		this.set_fs(fs_material, metallic, roughness, flags, normal_strength)
 	}
 
@@ -3190,6 +3547,7 @@ export function register_builtins(r: serialize.Registry) {
 	r.register(DirectionalLight3D)
 	r.register(PointLight3D)
 	r.register(Environment3D)
+	r.register(Skybox3D)
 	r.register(MeshRenderer3D)
 	r.register(SkinnedModel3D)
 	r.register(BoneAttach3D)

@@ -252,6 +252,15 @@ fn scene_image(w int, h int, format gfx.PixelFormat, samples int, label &char) g
 	})
 }
 
+// color_attachments: a target of one color texture without depth.
+fn color_attachments(img gfx.Image, label &char) gfx.Attachments {
+	mut ad := gfx.AttachmentsDesc{}
+	unsafe { vmemset(&ad, 0, int(sizeof(ad))) }
+	ad.colors[0].image = img
+	ad.label = label
+	return gfx.make_attachments(&ad)
+}
+
 fn (t &SceneTarget) destroy() {
 	gfx.destroy_attachments(t.atts)
 	gfx.destroy_image(t.img)
@@ -341,7 +350,7 @@ fn (mut r Renderer3D) screen_quad() ?int {
 }
 
 // draw_screen fills the target with a shader over some textures. `quad` comes from screen_quad.
-fn (mut r Renderer3D) draw_screen(pip gfx.Pipeline, imgs []gfx.Image, quad int, fs &f32, fs_len int) {
+fn (mut r Renderer3D) draw_screen(pip gfx.Pipeline, imgs []gfx.Image, smp gfx.Sampler, quad int, fs &f32, fs_len int) {
 	gfx.apply_pipeline(pip)
 	mut b := gfx.Bindings{}
 	b.vertex_buffers[0] = r.gpu.bb_vbuf
@@ -350,7 +359,7 @@ fn (mut r Renderer3D) draw_screen(pip gfx.Pipeline, imgs []gfx.Image, quad int, 
 	for i, img in imgs {
 		b.fs.images[i] = img
 	}
-	b.fs.samplers[0] = r.gpu.smp_clamp
+	b.fs.samplers[0] = smp
 	gfx.apply_bindings(&b)
 	mvp := core.Mat4.identity()
 	gfx.apply_uniforms(.vs, 0, &gfx.Range{
@@ -374,5 +383,5 @@ fn (mut r Renderer3D) draw_post(width int, height int) {
 	pip := r.gpu.pipeline(5, if r.clear_to_fog { Blend.opaque } else { Blend.alpha }, false)
 	glow := if r.bloom_on { r.gpu.bloom[0].img } else { r.gpu.white }
 	fs := r.post.post_uniforms(r.space, r.bloom_on)
-	r.draw_screen(pip, [r.gpu.scene.img, glow], quad, fs.data, fs.len)
+	r.draw_screen(pip, [r.gpu.scene.img, glow], r.gpu.smp_clamp, quad, fs.data, fs.len)
 }

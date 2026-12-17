@@ -102,6 +102,11 @@ mut:
 	bloom_failed  bool
 	bloom         []BloomLevel // made for `scene`, from large to small
 	in_scene_pass bool // drawing into `scene`: its pipelines have another color format than the window's
+	// Skybox3D.reflections (see reflection.v)
+	shd_sky_blur   gfx.Shader
+	sky_map        SkyMap
+	sky_map_ok     bool
+	sky_map_failed bool
 	meshes    map[string]GpuMesh
 	prims     map[string]GpuMesh // built-in shapes by name
 	grids     map[int]GpuMesh    // the grid shape by its number of cells
@@ -140,7 +145,7 @@ fn (mut g Gpu) init() bool {
 	}
 	g.lang = lang
 	mesh_images := [ShaderImage{'tex_smp', 0}, ShaderImage{'nrm_smp', 0}, ShaderImage{'mr_smp', 0},
-		ShaderImage{'shadow_smp', 1}]
+		ShaderImage{'shadow_smp', 1}, ShaderImage{'sky_smp', 0}]
 	g.shd_mesh = make_shader(lang, mesh_vs(lang, .plain), mesh_fs(lang, false), MeshKind.plain.attrs(),
 		vs_static_slots, fs_slots, 'velo3d-mesh', mesh_images) or {
 		eprintln('[render3d] ${err}')
@@ -233,7 +238,7 @@ fn (mut g Gpu) init() bool {
 
 // pipeline: kind 0 = mesh, 1 = skinned mesh, 2 = billboard, 3 = shadow map (mesh), 4 = shadow map (skinned mesh),
 // 5 = the post-processing of the whole picture, 6 = instanced mesh, 7 = shadow map (instanced mesh),
-// 8 = a step of the bloom.
+// 8 = a step of the bloom, 9 = the blur of the sky for reflections.
 fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 	to_scene := g.in_scene_pass && kind in [0, 1, 2, 6]
 	// the bloom textures have the scene target's format
@@ -243,11 +248,12 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 	}
 	mut pd := gfx.PipelineDesc{}
 	unsafe { vmemset(&pd, 0, int(sizeof(pd))) }
-	if kind in [2, 5, 8] {
+	if kind in [2, 5, 8, 9] {
 		pd.shader = match kind {
 			2 { g.shd_bb }
 			5 { g.shd_post }
-			else { g.shd_bloom }
+			8 { g.shd_bloom }
+			else { g.shd_sky_blur }
 		}
 		pd.layout.buffers[0].stride = int(sizeof(BVertex))
 		pd.layout.attrs[0] = gfx.VertexAttrDesc{
@@ -338,9 +344,9 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 		// over everything; its colors are premultiplied
 		C.velo3d_depth(&pd, int(gfx.CompareFunc.always), false)
 		pd.colors[0].blend.src_factor_rgb = .one
-	} else if kind == 8 {
+	} else if kind in [8, 9] {
 		C.velo3d_depth(&pd, int(gfx.CompareFunc.always), false)
-		C.velo3d_color_target(&pd, int(g.scene.format))
+		C.velo3d_color_target(&pd, int(if kind == 8 { g.scene.format } else { gfx.PixelFormat.rgba8 }))
 	} else if to_scene {
 		C.velo3d_scene_target(&pd, int(g.scene.format), g.scene.samples)
 	}

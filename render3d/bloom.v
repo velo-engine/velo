@@ -1,6 +1,5 @@
 module render3d
 
-import math
 import sokol.gfx
 
 // Bloom: what is brighter than a threshold glows into its surroundings (PostProcess3D.bloom). The bright part of the
@@ -130,11 +129,7 @@ fn (mut g Gpu) ensure_bloom() bool {
 	}
 	for size in bloom_sizes(g.scene.w, g.scene.h) {
 		img := scene_image(size[0], size[1], g.scene.format, 1, c'velo3d-bloom')
-		mut ad := gfx.AttachmentsDesc{}
-		unsafe { vmemset(&ad, 0, int(sizeof(ad))) }
-		ad.colors[0].image = img
-		ad.label = c'velo3d-bloom-attachments'
-		atts := gfx.make_attachments(&ad)
+		atts := color_attachments(img, c'velo3d-bloom-attachments')
 		g.bloom << BloomLevel{size[0], size[1], img, atts}
 		if gfx.query_attachments_state(atts) != .valid {
 			g.free_bloom()
@@ -204,6 +199,6 @@ fn (mut r Renderer3D) bloom_pass(to BloomLevel, src gfx.Image, fs [8]f32, blend 
 	}
 	pass.label = c'velo3d-bloom-pass'
 	gfx.begin_pass(&pass)
-	r.draw_screen(r.gpu.pipeline(8, blend, false), [src], quad, &fs[0], fs.len)
+	r.draw_screen(r.gpu.pipeline(8, blend, false), [src], r.gpu.smp_clamp, quad, &fs[0], fs.len)
 	gfx.end_pass()
 }
