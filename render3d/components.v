@@ -193,7 +193,7 @@ pub mut:
 }
 
 // PointLight3D — light from the node's position, fading to nothing at `range` (torches, magic, explosions).
-// The renderer uses the first 4 active ones.
+// Any number of them can be active; each mesh is lit by the 4 that matter most to it.
 pub struct PointLight3D {
 	core.Component
 pub mut:

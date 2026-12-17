@@ -2,7 +2,6 @@ module render3d
 
 import math
 import os
-import rand
 import sokol.gfx
 import velo.core
 import velo.assets
@@ -17,9 +16,14 @@ mut:
 	gpu   Gpu
 	db    &assets.AssetDatabase = unsafe { nil }
 	items []DrawItem
+	solid []SolidKey // the draw order of the opaque items (see sort_solid)
+	lights Lights    // what gather found in the scene, besides the items
+	// The items and lights were gathered by prepare for this scene: draw_view uses them instead of walking again.
+	gathered &core.Scene = unsafe { nil }
 	bb    map[string][]BVertex // billboard groups: '<image key>|<blend>' -> vertices
 	order []string             // billboard groups in first-use order
-	fs    []f32
+	fs    []f32 // fragment shader uniforms of the next draw
+	vs    []f32 // vertex shader uniforms, room for a skinned mesh
 	vp    core.Mat4
 	cam   &Camera3D = unsafe { nil }
 	right core.Vec3
@@ -60,7 +64,79 @@ struct DrawItem {
 	world core.Mat4
 	comp  voidptr
 	blend Blend
-	dist  f32
+	// Bounding sphere in world space (see item_sphere); sized = false when the size is not known.
+	center core.Vec3
+	radius f32
+	sized  bool
+mut:
+	dist f32 // from the eye to the node
+}
+
+// SolidKey — where an opaque item comes in the draw order.
+struct SolidKey {
+	band  int // distance from the eye, in steps that double every two bands
+	state u64 // items with the same pipeline, mesh and texture have the same value
+	index int // in Renderer3D.items
+}
+
+// band_around: the band of things the eye is inside of (the ground, a room) or whose size is not known.
+const band_around = 1000
+
+fn compare_solid(a &SolidKey, b &SolidKey) int {
+	if a.band != b.band {
+		return if a.band < b.band { -1 } else { 1 }
+	}
+	if a.state != b.state {
+		return if a.state < b.state { -1 } else { 1 }
+	}
+	return a.index - b.index
+}
+
+// sort_solid orders the opaque items: near ones first, so the depth test rejects what they hide before it is shaded;
+// at about the same distance, items that share their GPU state follow each other. The ground comes last.
+fn (mut r Renderer3D) sort_solid(eye core.Vec3) {
+	r.solid.clear()
+	for i, it in r.items {
+		if it.blend != .opaque || it.kind !in [.mesh, .skinned, .terrain] {
+			continue
+		}
+		mut band := band_around
+		if it.sized {
+			d := it.center.distance(eye) - it.radius
+			if d > 0 {
+				band = int(2 * math.log2(1 + d))
+			}
+		}
+		r.solid << SolidKey{
+			band:  band
+			state: item_state(it)
+			index: i
+		}
+	}
+	r.solid.sort_with_compare(compare_solid)
+}
+
+fn item_state(it DrawItem) u64 {
+	match it.kind {
+		.mesh {
+			c := unsafe { &MeshRenderer3D(it.comp) }
+			mesh := if c.model_data != unsafe { nil } {
+				u64(voidptr(c.model_data))
+			} else {
+				u64(c.mesh.hash())
+			}
+			look := u64(c.texture.id.hash()) * 31 + u64(c.pattern.hash())
+			cull := if c.double_sided { u64(1) } else { u64(0) }
+			return (cull << 62) | ((mesh * 31 + look) >> 2)
+		}
+		.skinned {
+			c := unsafe { &SkinnedModel3D(it.comp) }
+			return (u64(1) << 63) | (u64(voidptr(c.data)) >> 2)
+		}
+		else {
+			return 0
+		}
+	}
 }
 
 pub fn new_renderer(db &assets.AssetDatabase) &Renderer3D {
@@ -93,33 +169,40 @@ pub:
 // the sun's shadow map and, with a PostProcess3D in the scene, the world itself. velo.app calls it through
 // App.world_prepass; without it (the editor's scene view) a frame has no real shadows and no post-processing.
 pub fn (mut r Renderer3D) prepare(scene &core.Scene, width int, height int) {
-	r.post = unsafe { nil }
 	r.post_on = false
-	r.render_shadow_map(scene, width, height)
-	if scene != unsafe { nil } && width > 0 && height > 0 {
-		r.render_scene_target(scene, width, height)
-	}
-}
-
-fn (mut r Renderer3D) render_shadow_map(scene &core.Scene, width int, height int) {
 	r.shadow_on = false
-	r.shadow_draw_calls = 0
-	r.shadow_triangles = 0
-	r.shadow_casters = 0
+	r.gathered = unsafe { nil }
 	if scene == unsafe { nil } || width <= 0 || height <= 0 {
 		return
 	}
+	r.gather(scene)
+	r.gathered = unsafe { scene }
+	r.render_shadow_map(width, height)
+	r.render_scene_target(scene, width, height)
+}
+
+// gather walks the scene once and notes what there is to draw, the lights, the camera, the sky and the post-processing.
+fn (mut r Renderer3D) gather(scene &core.Scene) {
 	r.items.clear()
 	r.cam = unsafe { nil }
 	r.sky = unsafe { nil }
-	mut fr := Lights{
-		sun: DirectionalLight3D{
+	r.post = unsafe { nil }
+	r.lights = Lights{
+		points: r.lights.points
+		sun:    DirectionalLight3D{
 			intensity: 0
 		}
 	}
-	r.collect(scene.root, mut fr)
-	sun := fr.sun
-	if !fr.has_sun || !sun.shadows || sun.intensity <= 0 || r.cam == unsafe { nil } {
+	r.lights.points.clear()
+	r.collect(scene.root, core.Mat4.identity())
+}
+
+fn (mut r Renderer3D) render_shadow_map(width int, height int) {
+	r.shadow_draw_calls = 0
+	r.shadow_triangles = 0
+	r.shadow_casters = 0
+	sun := r.lights.sun
+	if !r.lights.has_sun || !sun.shadows || sun.intensity <= 0 || r.cam == unsafe { nil } {
 		return
 	}
 	if !r.gpu.init() {
@@ -256,10 +339,7 @@ fn (mut r Renderer3D) draw_shadow_item(it DrawItem, light_vp core.Mat4) {
 		.mesh {
 			c := unsafe { &MeshRenderer3D(it.comp) }
 			if c.model_data != unsafe { nil } {
-				m := c.model_data
-				key := 'model:${voidptr(m)}'
-				for i, me in m.meshes {
-					gm := r.gpu.mesh_for('${key}:${i}', &me)
+				for gm in r.gpu.model(c.model_data).meshes {
 					r.draw_shadow_mesh(gm, it.world, light_vp, []core.Mat4{})
 				}
 			} else if gm := r.primitive_mesh(c) {
@@ -268,10 +348,7 @@ fn (mut r Renderer3D) draw_shadow_item(it DrawItem, light_vp core.Mat4) {
 		}
 		.skinned {
 			s := unsafe { &SkinnedModel3D(it.comp) }
-			m := s.data
-			key := 'model:${voidptr(m)}'
-			for i, me in m.meshes {
-				gm := r.gpu.mesh_for('${key}:${i}', &me)
+			for gm in r.gpu.model(s.data).meshes {
 				r.draw_shadow_mesh(gm, it.world, light_vp, if gm.skinned {
 					s.skin
 				} else {
@@ -298,10 +375,10 @@ fn (mut r Renderer3D) draw_shadow_mesh(gm GpuMesh, world core.Mat4, light_vp cor
 	b.vertex_buffers[0] = gm.vbuf
 	b.index_buffer = gm.ibuf
 	gfx.apply_bindings(&b)
-	vs := r.vs_uniforms(light_vp, world, skin, skinned)
+	slots := r.fill_vs(light_vp, world, skin, skinned)
 	gfx.apply_uniforms(.vs, 0, &gfx.Range{
-		ptr:  vs.data
-		size: uint(vs.len * 4)
+		ptr:  r.vs.data
+		size: uint(slots * 16)
 	})
 	gfx.draw(0, gm.count, 1)
 	r.shadow_draw_calls++
@@ -331,16 +408,11 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 	if scene == unsafe { nil } || width <= 0 || height <= 0 {
 		return
 	}
-	r.items.clear()
-	r.cam = unsafe { nil }
-	r.sky = unsafe { nil }
-	mut fr := Lights{
-		sun: DirectionalLight3D{
-			intensity: 0
-		}
+	if voidptr(r.gathered) != voidptr(scene) {
+		r.gather(scene)
 	}
-	r.collect(scene.root, mut fr)
-	env, sun, has_sun, points := fr.env, fr.sun, fr.has_sun, fr.points
+	r.gathered = unsafe { nil } // used up: culling below drops items
+	env, sun := r.lights.env, r.lights.sun
 	if opts.camera != unsafe { nil } {
 		r.cam = opts.camera
 	}
@@ -365,29 +437,25 @@ pub fn (mut r Renderer3D) draw_view(scene &core.Scene, opts ViewOptions) {
 	}
 	r.vp = proj * cam.view
 	r.culled = r.cull_to_view(cam.projection * cam.view)
-	for i, it in r.items {
-		r.items[i] = DrawItem{
-			...it
-			dist: it.world.translation_part().distance(cam.eye)
-		}
+	for mut it in r.items {
+		it.dist = it.world.translation_part().distance(cam.eye)
 	}
+	r.sort_solid(cam.eye)
 	inv := cam.view.inverse()
 	r.right = inv.axis(0).normalized()
 	r.up = inv.axis(1).normalized()
 	gfx.apply_viewport(opts.x, opts.y, width, height, true)
 	gfx.apply_scissor_rect(opts.x, opts.y, width, height, true)
-	r.setup_fs(env, sun, has_sun, points)
+	r.setup_fs(env, sun, r.lights.has_sun)
+	// opaque first, then the sky where nothing covers it, the blob shadows, and transparent things far to near
+	for k in r.solid {
+		r.draw_item(r.items[k.index])
+	}
 	if r.clear_to_fog {
 		if r.sky != unsafe { nil } {
 			r.draw_sky(sun.direction.normalized().neg())
 		} else {
 			r.draw_background(env)
-		}
-	}
-	// opaque first, then the blob shadows, then transparent things far to near
-	for it in r.items {
-		if it.blend == .opaque && (it.kind == .mesh || it.kind == .skinned || it.kind == .terrain) {
-			r.draw_item(it)
 		}
 	}
 	r.bb.clear()
@@ -486,103 +554,86 @@ fn (mut r Renderer3D) add_grid(step f32) {
 	}
 }
 
-// Lights — the camera-independent state collect gathers from the tree.
+// Lights — the lights and the environment gather found in the tree.
 struct Lights {
 mut:
 	env     Environment3D
 	sun     DirectionalLight3D
 	has_sun bool
-	points  []f32
+	points  []LightPoint
 }
 
-fn (mut r Renderer3D) collect(n &core.Node, mut fr Lights) {
+// collect notes the components of `n` and its children; `parent` is the world matrix of the node above.
+fn (mut r Renderer3D) collect(n &core.Node, parent core.Mat4) {
 	if !n.active {
 		return
 	}
-	world := if n.components.len > 0 { world_matrix(n) } else { core.Mat4.identity() }
+	mut world := parent
+	for c in n.components {
+		if c is Transform3D {
+			world = parent * c.local_matrix()
+			break
+		}
+	}
 	for c in n.components {
 		if !c.enabled {
 			continue
 		}
-		if c is Environment3D {
-			fr.env = *c
-		} else if c is DirectionalLight3D {
-			if !fr.has_sun {
-				fr.sun = *c
-				fr.has_sun = true
+		if c is MeshRenderer3D {
+			r.add_item(.mesh, blend_from(c.blend), n, voidptr(c), world)
+		} else if c is SkinnedModel3D {
+			r.add_item(.skinned, .opaque, n, voidptr(c), world)
+		} else if c is Particles3D {
+			r.add_item(.particles, if c.additive { Blend.additive } else { Blend.alpha }, n,
+				voidptr(c), world)
+		} else if c is Trail3D {
+			r.add_item(.trail, if c.additive { Blend.additive } else { Blend.alpha }, n, voidptr(c),
+				world)
+		} else if c is Terrain3D {
+			if c.model != unsafe { nil } {
+				r.add_item(.terrain, .opaque, n, voidptr(c), world)
 			}
 		} else if c is PointLight3D {
-			if fr.points.len < max_point_lights * 8 {
-				p := world.translation_part()
-				f := if c.flicker > 0 { 1 - c.flicker * rand.f32() * 0.5 } else { f32(1) }
-				k := c.intensity * f / 255
-				fr.points << [p.x, p.y, p.z, c.range, f32(c.color.r) * k, f32(c.color.g) * k,
-					f32(c.color.b) * k, 0]
+			if c.range > 0 && c.intensity > 0 {
+				r.lights.points << c.light_point(world.translation_part())
 			}
-		}
-	}
-	if r.cam == unsafe { nil } {
-		for c in n.get_components[Camera3D]() {
-			if c.enabled {
-				r.cam = unsafe { c }
-				break
+		} else if c is Environment3D {
+			r.lights.env = *c
+		} else if c is DirectionalLight3D {
+			if !r.lights.has_sun {
+				r.lights.sun = *c
+				r.lights.has_sun = true
 			}
-		}
-	}
-	for c in n.get_components[MeshRenderer3D]() {
-		if c.enabled {
-			r.add_item(.mesh, blend_from(c.blend), n, c, world)
-		}
-	}
-	for c in n.get_components[SkinnedModel3D]() {
-		if c.enabled {
-			r.add_item(.skinned, .opaque, n, c, world)
-		}
-	}
-	for c in n.get_components[Particles3D]() {
-		if c.enabled {
-			r.add_item(.particles, if c.additive { Blend.additive } else { Blend.alpha }, n, c,
-				world)
-		}
-	}
-	for c in n.get_components[Terrain3D]() {
-		if c.enabled && c.model != unsafe { nil } {
-			r.add_item(.terrain, .opaque, n, c, world)
-		}
-	}
-	if r.sky == unsafe { nil } {
-		for c in n.get_components[Skybox3D]() {
-			if c.enabled {
-				r.sky = unsafe { c }
-				break
+		} else if c is Camera3D {
+			if r.cam == unsafe { nil } {
+				r.cam = unsafe { &Camera3D(voidptr(c)) }
 			}
-		}
-	}
-	if r.post == unsafe { nil } {
-		for c in n.get_components[PostProcess3D]() {
-			if c.enabled {
-				r.post = unsafe { c }
-				break
+		} else if c is Skybox3D {
+			if r.sky == unsafe { nil } {
+				r.sky = unsafe { &Skybox3D(voidptr(c)) }
 			}
-		}
-	}
-	for c in n.get_components[Trail3D]() {
-		if c.enabled {
-			r.add_item(.trail, if c.additive { Blend.additive } else { Blend.alpha }, n, c, world)
+		} else if c is PostProcess3D {
+			if r.post == unsafe { nil } {
+				r.post = unsafe { &PostProcess3D(voidptr(c)) }
+			}
 		}
 	}
 	for ch in n.children {
-		r.collect(ch, mut fr)
+		r.collect(ch, world)
 	}
 }
 
 fn (mut r Renderer3D) add_item(kind ItemKind, blend Blend, n &core.Node, comp voidptr, world core.Mat4) {
+	center, radius, sized := item_sphere(kind, comp, world)
 	r.items << DrawItem{
-		kind:  kind
-		node:  n
-		world: world
-		comp:  comp
-		blend: blend
+		kind:   kind
+		node:   n
+		world:  world
+		comp:   comp
+		blend:  blend
+		center: center
+		radius: radius
+		sized:  sized
 	}
 }
 
@@ -601,7 +652,7 @@ fn (mut r Renderer3D) set_fs(slot int, v [4]f32) {
 	r.fs[slot * 4 + 3] = v[3]
 }
 
-fn (mut r Renderer3D) setup_fs(env Environment3D, sun DirectionalLight3D, has_sun bool, points []f32) {
+fn (mut r Renderer3D) setup_fs(env Environment3D, sun DirectionalLight3D, has_sun bool) {
 	if r.fs.len != fs_slots * 4 {
 		r.fs = []f32{len: fs_slots * 4}
 	}
@@ -617,9 +668,6 @@ fn (mut r Renderer3D) setup_fs(env Environment3D, sun DirectionalLight3D, has_su
 	r.set_fs(fs_camera, [eye.x, eye.y, eye.z, env.fog_density]!)
 	fog := color4(env.fog_color, 1)
 	r.set_fs(fs_fog, [fog[0], fog[1], fog[2], 0]!)
-	for i, v in points {
-		r.fs[fs_points * 4 + i] = v
-	}
 	if r.shadow_on {
 		r.set_fs(fs_shadow, r.shadow_params)
 		for i in 0 .. 16 {
@@ -628,13 +676,28 @@ fn (mut r Renderer3D) setup_fs(env Environment3D, sun DirectionalLight3D, has_su
 	}
 }
 
+// set_points fills the point light slots with the lights that matter most to an item (see strongest_lights).
+fn (mut r Renderer3D) set_points(it DrawItem) {
+	picked, n := strongest_lights(r.lights.points, it.center, it.radius, it.sized, r.cam.eye)
+	for i in 0 .. max_point_lights {
+		if i < n {
+			l := r.lights.points[picked[i]]
+			r.set_fs(fs_points + i * 2, [l.pos.x, l.pos.y, l.pos.z, l.range]!)
+			r.set_fs(fs_points + i * 2 + 1, [l.r, l.g, l.b, 0]!)
+		} else {
+			r.set_fs(fs_points + i * 2, [f32(0), 0, 0, 0]!) // range 0: no light
+		}
+	}
+}
+
 // draw_background: a vertical gradient from the fog color (horizon) to a deeper sky color, behind everything.
 fn (mut r Renderer3D) draw_background(env Environment3D) {
 	fog := env.fog_color
 	top := core.rgba(u8(f32(fog.r) * 0.62), u8(f32(fog.g) * 0.66), u8(f32(fog.b) * 0.82), 255)
-	// a screen-filling quad at the far plane, in clip space through an identity matrix
+	// a screen-filling quad on the far plane (so it only fills what nothing covers), in clip space through an
+	// identity matrix
 	mut verts := []BVertex{cap: 4}
-	z := f32(0.99999)
+	z := f32(1)
 	verts << BVertex{-1, 1, z, 0, 0, pack_color(top)}
 	verts << BVertex{-1, -1, z, 0, 1, pack_color(fog)}
 	verts << BVertex{1, -1, z, 1, 1, pack_color(fog)}
@@ -645,6 +708,7 @@ fn (mut r Renderer3D) draw_background(env Environment3D) {
 // ---------- Meshes ----------
 
 fn (mut r Renderer3D) draw_item(it DrawItem) {
+	r.set_points(it)
 	match it.kind {
 		.mesh {
 			mut m := unsafe { &MeshRenderer3D(it.comp) }
@@ -666,25 +730,17 @@ fn (mut r Renderer3D) texture_image(ref assets.AssetRef[assets.Texture]) ?gfx.Im
 	if !ref.is_set() || r.db == unsafe { nil } {
 		return none
 	}
-	key := 'asset:${ref.id}'
-	if t := r.gpu.textures[key] {
+	key := ref.id
+	if t := r.gpu.assets[key] {
 		return if t.w > 0 { t.img } else { none }
 	}
 	path := r.db.abs_path(r.db.entry(r.db.resolve(ref.id) or { ref.id }) or {
-		r.gpu.textures[key] = GpuTexture{}
+		r.gpu.assets[key] = GpuTexture{}
 		return none
 	})
-	bytes := read_file_bytes(path)
-	t := r.gpu.texture_from_bytes(key, bytes)?
-	return t.img
-}
-
-fn (mut r Renderer3D) model_texture(m &model3d.Model, key string, i int) ?gfx.Image {
-	if i < 0 || i >= m.textures.len {
-		return none
-	}
-	t := r.gpu.texture_from_bytes('${key}:tex${i}', m.textures[i].bytes)?
-	return t.img
+	t := r.gpu.texture_from_bytes('asset:${key}', read_file_bytes(path)) or { GpuTexture{} }
+	r.gpu.assets[key] = t
+	return if t.w > 0 { t.img } else { none }
 }
 
 // Maps — the textures of one draw besides the base color: normal map and metallic-roughness map (white = none).
@@ -713,17 +769,23 @@ fn (mut r Renderer3D) set_material(pbr bool, metallic f32, roughness f32, has_no
 
 // primitive_mesh: the GPU mesh of a built-in shape (uploaded on first use).
 fn (mut r Renderer3D) primitive_mesh(c &MeshRenderer3D) ?GpuMesh {
-	mut key := 'prim:${c.mesh}'
-	mut md := model3d.MeshData{}
 	if c.mesh == 'grid' {
-		key = 'prim:grid:${c.grid_cells}'
-		if key !in r.gpu.meshes {
-			md = model3d.grid(1, if c.grid_cells > 0 { c.grid_cells } else { 1 })
+		cells := if c.grid_cells > 0 { c.grid_cells } else { 1 }
+		if gm := r.gpu.grids[cells] {
+			return gm
 		}
-	} else if key !in r.gpu.meshes {
-		md = model3d.primitive(c.mesh) or { return none }
+		md := model3d.grid(1, cells)
+		gm := upload_mesh(&md)
+		r.gpu.grids[cells] = gm
+		return gm
 	}
-	return r.gpu.mesh_for(key, &md)
+	if gm := r.gpu.prims[c.mesh] {
+		return gm
+	}
+	md := model3d.primitive(c.mesh) or { return none }
+	gm := upload_mesh(&md)
+	r.gpu.prims[c.mesh] = gm
+	return gm
 }
 
 fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4) {
@@ -738,15 +800,14 @@ fn (mut r Renderer3D) draw_mesh_renderer(mut c MeshRenderer3D, world core.Mat4) 
 	user_mr := r.texture_image(c.metal_rough_map)
 	if c.model_data != unsafe { nil } {
 		m := c.model_data
-		key := 'model:${voidptr(m)}'
+		gmo := r.gpu.model(m)
 		for i, me in m.meshes {
-			gm := r.gpu.mesh_for('${key}:${i}', &me)
-			img := if c.texture.is_set() { user_tex } else { r.model_texture(m, key, me.texture) or {
-					user_tex} }
-			nrm := user_nrm or { r.model_texture(m, key, me.normal_texture) or { r.gpu.white } }
-			mr := user_mr or { r.model_texture(m, key, me.mr_texture) or { r.gpu.white } }
-			has_nrm := user_nrm != none || (me.normal_texture >= 0 && me.normal_texture < m.textures.len)
-			has_mr := user_mr != none || (me.mr_texture >= 0 && me.mr_texture < m.textures.len)
+			gm, mm := gmo.meshes[i], gmo.maps[i]
+			img := if mm.has_tex && !c.texture.is_set() { mm.tex } else { user_tex }
+			nrm := user_nrm or { mm.nrm }
+			mr := user_mr or { mm.mr }
+			has_nrm := user_nrm != none || mm.has_nrm
+			has_mr := user_mr != none || mm.has_mr
 			r.set_material(c.pbr, me.metallic, me.roughness, has_nrm, has_mr, c.receive_shadow,
 				c.normal_strength)
 			mc := color4(me.color, 1)
@@ -771,22 +832,18 @@ fn (mut r Renderer3D) draw_skinned(mut s SkinnedModel3D, world core.Mat4) {
 		return
 	}
 	m := s.data
-	key := 'model:${voidptr(m)}'
+	gmo := r.gpu.model(m)
 	tint := color4(s.color, 1)
 	em := color4(s.emissive, 1)
 	r.set_fs(fs_emissive, [em[0] + s.flash, em[1] + s.flash, em[2] + s.flash, s.rim]!)
 	r.set_fs(fs_uv, [f32(1), 1, 0, 0]!)
 	for i, me in m.meshes {
-		gm := r.gpu.mesh_for('${key}:${i}', &me)
-		img := r.model_texture(m, key, me.texture) or { r.gpu.white }
-		nrm := r.model_texture(m, key, me.normal_texture) or { r.gpu.white }
-		mr := r.model_texture(m, key, me.mr_texture) or { r.gpu.white }
-		r.set_material(s.pbr, me.metallic, me.roughness, me.normal_texture >= 0
-			&& me.normal_texture < m.textures.len, me.mr_texture >= 0 && me.mr_texture < m.textures.len,
-			s.receive_shadow, s.normal_strength)
+		gm, mm := gmo.meshes[i], gmo.maps[i]
+		r.set_material(s.pbr, me.metallic, me.roughness, mm.has_nrm, mm.has_mr, s.receive_shadow,
+			s.normal_strength)
 		mc := color4(me.color, 1)
 		r.set_fs(fs_tint, [tint[0] * mc[0], tint[1] * mc[1], tint[2] * mc[2], tint[3]]!)
-		r.draw_gpu_mesh(gm, img, Maps{nrm, mr}, world, .opaque, false, if gm.skinned {
+		r.draw_gpu_mesh(gm, mm.tex, Maps{mm.nrm, mm.mr}, world, .opaque, false, if gm.skinned {
 			s.skin
 		} else {
 			[]core.Mat4{}
@@ -794,10 +851,13 @@ fn (mut r Renderer3D) draw_skinned(mut s SkinnedModel3D, world core.Mat4) {
 	}
 }
 
-// vs_uniforms: the vertex shader's uniforms: view-projection, model matrix and, when skinned, the bone matrices.
-fn (r &Renderer3D) vs_uniforms(vp core.Mat4, world core.Mat4, skin []core.Mat4, skinned bool) []f32 {
-	slots := if skinned { vs_skinned_slots } else { vs_static_slots }
-	mut vs := []f32{len: slots * 4}
+// fill_vs writes the vertex shader's uniforms into `vs` (view-projection, model matrix and, when skinned, the bone
+// matrices) and returns how many vec4 slots are used.
+fn (mut r Renderer3D) fill_vs(vp core.Mat4, world core.Mat4, skin []core.Mat4, skinned bool) int {
+	if r.vs.len == 0 {
+		r.vs = []f32{len: vs_skinned_slots * 4}
+	}
+	mut vs := unsafe { r.vs }
 	for i in 0 .. 16 {
 		vs[i] = vp.m[i]
 		vs[16 + i] = world.m[i]
@@ -815,7 +875,7 @@ fn (r &Renderer3D) vs_uniforms(vp core.Mat4, world core.Mat4, skin []core.Mat4, 
 			}
 		}
 	}
-	return vs
+	return if skinned { vs_skinned_slots } else { vs_static_slots }
 }
 
 fn (mut r Renderer3D) draw_gpu_mesh(gm GpuMesh, img gfx.Image, maps Maps, world core.Mat4, blend Blend, cull bool, skin []core.Mat4) {
@@ -834,10 +894,10 @@ fn (mut r Renderer3D) draw_gpu_mesh(gm GpuMesh, img gfx.Image, maps Maps, world 
 	b.fs.samplers[0] = r.gpu.smp
 	b.fs.samplers[1] = r.gpu.smp_near
 	gfx.apply_bindings(&b)
-	vs := r.vs_uniforms(r.vp, world, skin, skinned)
+	slots := r.fill_vs(r.vp, world, skin, skinned)
 	gfx.apply_uniforms(.vs, 0, &gfx.Range{
-		ptr:  vs.data
-		size: uint(vs.len * 4)
+		ptr:  r.vs.data
+		size: uint(slots * 16)
 	})
 	gfx.apply_uniforms(.fs, 0, &gfx.Range{
 		ptr:  r.fs.data
@@ -1060,7 +1120,7 @@ fn (t &Terrain3D) layers_sig() int {
 	return int(s.hash())
 }
 
-// draw_sky: the Skybox3D as a big sphere around the eye, unlit and unfogged, before everything else.
+// draw_sky: the Skybox3D as a big sphere around the eye, unlit and unfogged, behind everything.
 fn (mut r Renderer3D) draw_sky(toward_sun core.Vec3) {
 	mut sky := r.sky
 	mut img := r.texture_image(sky.texture) or {

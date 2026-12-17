@@ -24,6 +24,8 @@ export class Config {
 	scale_mode = 'expand'
 	window_width = 0
 	window_height = 0
+	// Anti-aliasing samples of the 3D world (velo.render3d), 1 = off; the 2D world and the HUD are drawn without.
+	msaa = 4
 	assets_dir = 'assets'
 	scene = ''
 	background = core.rgba(30, 30, 40, 255)

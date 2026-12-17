@@ -53,7 +53,7 @@ node Main {
 | `Transform3D` | 3D position, rotation and scale of a node |
 | `Camera3D` | The view: `fov`, `near`, `far`, `target` (a node to look at). `world_to_screen` and `screen_ray` support HUD markers and picking. |
 | `DirectionalLight3D` | The sun: `direction`, `color`, `intensity`. `shadows = true` turns on real-time shadow maps (`shadow_distance`, `shadow_strength`, `shadow_bias`, `shadow_resolution`). |
-| `PointLight3D` | Light from the node, fading out at `range`. `flicker` for fire. Up to 4 at once. |
+| `PointLight3D` | Light from the node, fading out at `range`. `flicker` for fire. A scene can have any number; each mesh is lit by the 4 that matter most to it (see [Point lights](#point-lights)). |
 | `Environment3D` | Sky and ground ambient light, and distance fog. The background is a sky gradient in the fog color. |
 | `MeshRenderer3D` | A built-in shape (`cube`, `sphere`, `cylinder`, `cone`, `capsule`, `plane`, `torus`, `ring`, `disc`, `grid`) or a model. Fields: `texture` or a built-in `pattern`, `color`, `emissive`, `rim`, `blend` (`opaque`, `alpha`, `additive`), `unlit`, `uv_scale`, `uv_scroll`, `shadow` (blob), `cast_shadow`, `receive_shadow`, and the material fields `pbr`, `metallic`, `roughness`, `normal_map`, `metal_rough_map`, `normal_strength`. |
 | `SkinnedModel3D` | An animated model. Fields: `clip`, `speed`, `looping`, `in_place` (drops the clip's root motion), `fade` (cross-fade on `play(name)`), `color`, `emissive`, `rim`, `cast_shadow`, `receive_shadow`, `pbr`, `normal_strength`. Methods: `hit_flash()`, `bone_world(name)`. |
@@ -85,6 +85,12 @@ MeshRenderer3D { mesh = "sphere"  color = [230, 190, 90]  pbr = true  metallic =
 MeshRenderer3D { mesh = "cube"  pbr = true  normal_map = @asset("d3a10020")  uv_scale = [3, 1.5] }
 ```
 
+## Point lights
+
+Every frame the renderer picks up to 4 point lights for each mesh and skinned model: the brightest ones that reach it. Lights whose range is out of sight are skipped.
+
+- The ground and other things around the camera (a `grid`, a `Terrain3D`, a room you stand in) also get 4 lights in all, the ones that matter most near the camera. With more than 4 in view, some pools of light on the ground are missing and can appear or vanish while the camera moves. Split a large floor into several meshes (not `grid`) if it needs more.
+
 ## Post-processing
 
 Off by default. Add one `PostProcess3D` to a scene (or to a node from code) and the 3D world is drawn into a texture first, then graded onto the window. The HUD (Canvas nodes) is drawn afterwards and is never touched.
@@ -102,7 +108,7 @@ node Post { PostProcess3D { exposure = 1.1  saturation = 1.15  contrast = 1.05  
 | `vignette`, `vignette_radius`, `vignette_color` | How strong the corners are covered (0..1), where that starts (0 = middle, 1 = corners) and with which color |
 
 - Set `enabled = false` on the component to switch it off at run time, e.g. from a quality setting; the texture's memory is given back.
-- The texture holds half floats where the GPU can render them, so highlights above white survive until tone mapping; otherwise it is rgba8. It keeps the window's anti-aliasing (`msaa`) on desktop and mobile. The web build has no anti-aliasing, with or without it.
+- The texture holds half floats where the GPU can render them, so highlights above white survive until tone mapping; otherwise it is rgba8. It keeps the window's anti-aliasing (`msaa`) on desktop and mobile. The web build anti-aliases the 3D world the same way (see [WebGL](../platforms/webgl.md)).
 - `soft` also lowers pure white a little (to about 93%) to leave room for brighter light. Use `none` for a scene that must keep exact whites.
 - It costs one more full-screen pass and, with 4x MSAA, about 56 bytes of GPU memory per pixel. Measure on a low-end phone before shipping with it on.
 

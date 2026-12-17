@@ -114,7 +114,11 @@ ${skin}
 	float4x4 model = float4x4(u.p[4], u.p[5], u.p[6], u.p[7]);
 	float4 w = model * float4(pos, 1.0);
 	o.world = w.xyz;
-	o.normal = (model * float4(nrm, 0.0)).xyz;
+	// normals follow the cofactor matrix (the inverse transpose up to a scale): right when the axes scale differently
+	float3 c0 = cross(model[1].xyz, model[2].xyz), c1 = cross(model[2].xyz, model[0].xyz), c2 = cross(model[0].xyz, model[1].xyz);
+	float mirror = dot(model[0].xyz, c0) < 0.0 ? -1.0 : 1.0;
+	float3 wn = (c0 * nrm.x + c1 * nrm.y + c2 * nrm.z) * mirror;
+	o.normal = wn / max(length(wn), 1e-20);
 	o.uv = in.uv;
 	o.pos = vp * w;
 	return o;
@@ -156,7 +160,11 @@ ${skin}
 	mat4 model = mat4(vs_params[4], vs_params[5], vs_params[6], vs_params[7]);
 	vec4 w = model * vec4(pos, 1.0);
 	v_world = w.xyz;
-	v_normal = (model * vec4(nrm, 0.0)).xyz;
+	// normals follow the cofactor matrix (the inverse transpose up to a scale): right when the axes scale differently
+	vec3 c0 = cross(model[1].xyz, model[2].xyz), c1 = cross(model[2].xyz, model[0].xyz), c2 = cross(model[0].xyz, model[1].xyz);
+	float mirror = dot(model[0].xyz, c0) < 0.0 ? -1.0 : 1.0;
+	vec3 wn = (c0 * nrm.x + c1 * nrm.y + c2 * nrm.z) * mirror;
+	v_normal = wn / max(length(wn), 1e-20);
 	v_uv = uv;
 	gl_Position = vp * w;
 }

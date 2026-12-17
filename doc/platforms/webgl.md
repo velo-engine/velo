@@ -24,6 +24,7 @@ Requires [Node.js](https://nodejs.org). The first build installs [esbuild](https
 - Scenes, prefabs and `.meta` files are used as they are.
 - V and JavaScript meet like this: structs are classes (value structs are copied where V copies them), `?T` is the value or `null`, `!T` errors are exceptions, enums are their names (for example `'quad_out'`), and maps are JavaScript `Map`s. Components list their serializable fields in a generated `static __fields`; this replaces the `$for field in T.fields` reflection used on desktop.
 - Assets are downloaded before the game starts. `assets.json` lists them, so loading stays synchronous. FBX models are parsed at that stage too, because their arrays are zlib-compressed and browsers inflate only asynchronously. Sounds are decoded up front.
+- The 3D world is anti-aliased with `msaa` samples (`app.new(msaa: ...)`, 4 by default, at most 2 on screens with a pixel ratio of 2 or more; 1 turns it off). This needs WebGL 2. The 2D world and the HUD are drawn without it.
 - Text uses the browser's fonts, so any language works. `.ttf` and `.otf` font assets also work.
 - Saved data goes to `localStorage`, as with `velo build web`.
 

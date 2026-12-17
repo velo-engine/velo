@@ -550,6 +550,23 @@ async function gltf_tests() {
 	check('gltf: .glb and .gltf are model assets', assets.kind_from_ext('a/b.GLB') === 'model' && assets.kind_from_ext('x.gltf') === 'model' && model3d.is_gltf_path('x.glb') && !model3d.is_gltf_path('x.fbx'))
 }
 
+// the parts of the 3D renderer that need no GPU: culling and the choice of point lights
+async function render3d_tests() {
+	const core = await import('../runtime/core.ts')
+	const r3 = await import('../runtime/render3d.ts')
+	const v = core.vec3
+	const planes = r3.frustum_of(core.Mat4.perspective(60, 1, 0.1, 100)) // from the origin along -z
+	check('render3d: culling', r3.sphere_visible(planes, v(0, 0, -10), 1) && !r3.sphere_visible(planes, v(0, 0, 10), 1) && !r3.sphere_visible(planes, v(50, 0, -10), 1) && !r3.sphere_visible(planes, v(0, 0, -150), 1))
+	check('render3d: culling keeps what crosses the edge', r3.sphere_visible(planes, v(7, 0, -10), 2))
+	const light = (x: number, power: number, range = 5) => ({ pos: v(x, 0, 0), range, r: power, g: power, b: power, power })
+	const far = [light(100, 9), light(101, 9), light(102, 9), light(103, 9)]
+	const near = [light(1, 1), light(3, 1), light(2, 1)]
+	const xs = (ls: { pos: { x: number } }[]) => ls.map((l) => l.pos.x).join()
+	check('render3d: lights out of reach do not count', xs(r3.strongest_lights([...far, ...near], v(0, 0, 0), 0.5, true, v(0, 0, 20))) === '1,2,3')
+	check('render3d: the 4 strongest lights', xs(r3.strongest_lights([4, 1, 5, 2, 3].map((x) => light(x, 1, 10)), v(0, 0, 0), 0.5, true, v(0, 0, 20))) === '1,2,3,4')
+	check('render3d: the ground takes the lights near the eye', xs(r3.strongest_lights([...far, ...near].map((l) => ({ ...l, power: 1 })), v(0, 0, 0), 0, false, v(102, 0, 0))) === '102,101,103,100')
+}
+
 const only = process.argv[2]
 if (!only || only === 'runtime') {
 	source_rules_test()
@@ -557,6 +574,7 @@ if (!only || only === 'runtime') {
 	await kine2d_ik_tests()
 	await model3d_tests()
 	await gltf_tests()
+	await render3d_tests()
 }
 if ((!only || only === 'lang') && existsSync(join(webgl, 'node_modules', '.bin', 'esbuild'))) language_test()
 console.log(`${passes} passed, ${failures} failed`)

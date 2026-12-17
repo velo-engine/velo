@@ -64,15 +64,15 @@ fn max_scale(w core.Mat4) f32 {
 }
 
 // item_sphere: the item's bounding sphere in world space; ok = false for items that are never culled.
-fn item_sphere(it DrawItem) (core.Vec3, f32, bool) {
-	match it.kind {
+fn item_sphere(kind ItemKind, comp voidptr, world core.Mat4) (core.Vec3, f32, bool) {
+	match kind {
 		.mesh {
-			m := unsafe { &MeshRenderer3D(it.comp) }
+			m := unsafe { &MeshRenderer3D(comp) }
 			if m.model_data != unsafe { nil } {
 				d := m.model_data
 				mid := (d.min + d.max).mul(0.5)
 				half := (d.max - d.min).mul(0.5).length()
-				return it.world.transform_point(mid), half * max_scale(it.world), true
+				return world.transform_point(mid), half * max_scale(world), true
 			}
 			if m.model.is_set() {
 				return core.Vec3{}, 0, false // not loaded yet
@@ -81,10 +81,10 @@ fn item_sphere(it DrawItem) (core.Vec3, f32, bool) {
 			if m.mesh == 'grid' {
 				return core.Vec3{}, 0, false
 			}
-			return it.world.translation_part(), 0.9 * max_scale(it.world), true
+			return world.translation_part(), 0.9 * max_scale(world), true
 		}
 		.skinned {
-			s := unsafe { &SkinnedModel3D(it.comp) }
+			s := unsafe { &SkinnedModel3D(comp) }
 			if s.data == unsafe { nil } {
 				return core.Vec3{}, 0, false
 			}
@@ -92,7 +92,7 @@ fn item_sphere(it DrawItem) (core.Vec3, f32, bool) {
 			mid := (d.min + d.max).mul(0.5)
 			// the rest pose's bounds; animations reach further (arms, attacks), so pad them
 			half := (d.max - d.min).mul(0.5).length() * 1.5
-			return it.world.transform_point(mid), half * max_scale(it.world), true
+			return world.transform_point(mid), half * max_scale(world), true
 		}
 		else {
 			return core.Vec3{}, 0, false
@@ -100,20 +100,28 @@ fn item_sphere(it DrawItem) (core.Vec3, f32, bool) {
 	}
 }
 
-// cull_to_view drops the meshes and skinned models outside the camera's frustum (projection without the Metal
-// depth fix). Returns how many items were dropped.
+// cull_to_view drops the meshes, skinned models and point lights outside the camera's frustum (projection without the Metal
+// depth fix). Returns how many items (not lights) were dropped.
 fn (mut r Renderer3D) cull_to_view(view_proj core.Mat4) int {
 	if !r.culling {
 		return 0
 	}
 	f := frustum_of(view_proj)
+	// a light whose range is out of sight lights nothing that is seen
+	mut lit := 0
+	for l in r.lights.points {
+		if f.sphere_visible(l.pos, l.range) {
+			r.lights.points[lit] = l
+			lit++
+		}
+	}
+	r.lights.points.trim(lit)
 	before := r.items.len
 	// compacted in place, not with filter(fn [f] ...): iOS devices can't run V closures
 	mut n := 0
 	for i in 0 .. before {
 		it := r.items[i]
-		c, rad, ok := item_sphere(it)
-		if !ok || f.sphere_visible(c, rad) {
+		if !it.sized || f.sphere_visible(it.center, it.radius) {
 			r.items[n] = it
 			n++
 		}
@@ -125,8 +133,8 @@ fn (mut r Renderer3D) cull_to_view(view_proj core.Mat4) int {
 // in_shadow_window: whether a caster can land in the shadow map: its sphere overlaps the map's square window
 // (light view space, centered at cx, cy, half-size `half`). Items without a size always pass.
 fn in_shadow_window(it DrawItem, light_view core.Mat4, cx f32, cy f32, half f32) bool {
-	c, rad, ok := item_sphere(it)
-	if !ok {
+	c, rad := it.center, it.radius
+	if !it.sized {
 		return true
 	}
 	l := light_view.transform_point(c)
@@ -136,8 +144,8 @@ fn in_shadow_window(it DrawItem, light_view core.Mat4, cx f32, cy f32, half f32)
 // casts_into_view: whether a caster's shadow can be seen: the caster itself, or the ground its shadow falls on
 // (the sphere slid along the light by about its own height), is inside the camera's frustum.
 fn casts_into_view(it DrawItem, f &Frustum, light_dir core.Vec3) bool {
-	c, rad, ok := item_sphere(it)
-	if !ok {
+	c, rad := it.center, it.radius
+	if !it.sized {
 		return true
 	}
 	if f.sphere_visible(c, rad) {

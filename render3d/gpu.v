@@ -96,7 +96,12 @@ mut:
 	scene         SceneTarget
 	in_scene_pass bool // drawing into `scene`: its pipelines have another color format than the window's
 	meshes    map[string]GpuMesh
+	prims     map[string]GpuMesh // built-in shapes by name
+	grids     map[int]GpuMesh    // the grid shape by its number of cells
+	models    map[voidptr]&GpuModel
 	textures  map[string]GpuTexture
+	assets    map[string]GpuTexture // texture assets by id, w = 0: cannot be read
+	pats      map[string]GpuTexture // patterns by name
 	versions  map[string]int // versioned_texture: the version each key was made from
 	white     gfx.Image
 	bb_vbuf   gfx.Buffer
@@ -417,11 +422,65 @@ fn downsample_rgba(px []u8, w int, h int) ([]u8, int, int) {
 	return out, nw, nh
 }
 
+// GpuModel — a model's meshes and their maps on the GPU. It keeps the model alive: `Gpu.models` finds it by address.
+@[heap]
+struct GpuModel {
+	source &model3d.Model
+mut:
+	meshes []GpuMesh
+	maps   []MeshMaps
+}
+
+// MeshMaps — the textures a model has for one of its meshes (white where it has none).
+struct MeshMaps {
+	tex     gfx.Image
+	nrm     gfx.Image
+	mr      gfx.Image
+	has_tex bool
+	has_nrm bool
+	has_mr  bool
+}
+
+// model uploads a model's meshes and textures on first use.
+fn (mut g Gpu) model(m &model3d.Model) &GpuModel {
+	if gm := g.models[voidptr(m)] {
+		return gm
+	}
+	mut gm := &GpuModel{
+		source: unsafe { m }
+	}
+	for me in m.meshes {
+		gm.meshes << upload_mesh(&me)
+		tex, has_tex := g.model_texture(m, me.texture)
+		nrm, has_nrm := g.model_texture(m, me.normal_texture)
+		mr, has_mr := g.model_texture(m, me.mr_texture)
+		gm.maps << MeshMaps{tex, nrm, mr, has_tex, has_nrm, has_mr}
+	}
+	g.models[voidptr(m)] = gm
+	return gm
+}
+
+fn (mut g Gpu) model_texture(m &model3d.Model, i int) (gfx.Image, bool) {
+	if i < 0 || i >= m.textures.len {
+		return g.white, false
+	}
+	t := g.texture_from_bytes('model:${voidptr(m)}:tex${i}', m.textures[i].bytes) or {
+		return g.white, false
+	}
+	return t.img, true
+}
+
 // mesh_for uploads `m` once under `key`.
 fn (mut g Gpu) mesh_for(key string, m &model3d.MeshData) GpuMesh {
 	if gm := g.meshes[key] {
 		return gm
 	}
+	gm := upload_mesh(m)
+	g.meshes[key] = gm
+	return gm
+}
+
+fn upload_mesh(m &model3d.MeshData) GpuMesh {
 	n := m.vertex_count()
 	skinned := m.is_skinned()
 	has_uv := m.uvs.len >= n * 2
@@ -480,14 +539,12 @@ fn (mut g Gpu) mesh_for(key string, m &model3d.MeshData) GpuMesh {
 		}
 		label: c'velo3d-indices'
 	})
-	gm := GpuMesh{
+	return GpuMesh{
 		vbuf:    vbuf
 		ibuf:    ibuf
 		count:   m.indices.len
 		skinned: skinned
 	}
-	g.meshes[key] = gm
-	return gm
 }
 
 // texture_from_bytes decodes an encoded image (PNG, JPEG, ...) once under `key`.
@@ -677,12 +734,13 @@ fn (mut g Gpu) pattern(name string) gfx.Image {
 	if name == '' || name == 'none' {
 		return g.white
 	}
-	key := 'pattern:${name}'
-	if t := g.textures[key] {
+	if t := g.pats[name] {
 		return t.img
 	}
 	px, s := pattern_pixels(name)
-	return g.texture_from_pixels(key, px, s, s).img
+	t := g.texture_from_pixels('pattern:${name}', px, s, s)
+	g.pats[name] = t
+	return t.img
 }
 
 fn (mut g Gpu) shape(name string) gfx.Image {

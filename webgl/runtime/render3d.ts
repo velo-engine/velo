@@ -929,7 +929,11 @@ ${skin}
 	mat4 model = mat4(vs_params[4], vs_params[5], vs_params[6], vs_params[7]);
 	vec4 w = model * vec4(pos, 1.0);
 	v_world = w.xyz;
-	v_normal = (model * vec4(nrm, 0.0)).xyz;
+	// normals follow the cofactor matrix (the inverse transpose up to a scale): right when the axes scale differently
+	vec3 c0 = cross(model[1].xyz, model[2].xyz), c1 = cross(model[2].xyz, model[0].xyz), c2 = cross(model[0].xyz, model[1].xyz);
+	float mirror = dot(model[0].xyz, c0) < 0.0 ? -1.0 : 1.0;
+	vec3 wn = (c0 * nrm.x + c1 * nrm.y + c2 * nrm.z) * mirror;
+	v_normal = wn / max(length(wn), 1e-20);
 	v_uv = uv;
 	gl_Position = vp * w;
 }
@@ -1268,13 +1272,18 @@ interface ShadowMap {
 	depth: WebGLRenderbuffer
 }
 
-// SceneTarget — the offscreen picture of the 3D world (PostProcess3D).
+// SceneTarget — the offscreen picture of the 3D world (anti-aliasing, PostProcess3D).
 interface SceneTarget {
 	w: number
 	h: number
-	fb: WebGLFramebuffer
-	tex: WebGLTexture
+	hdr: boolean // half floats were asked for
+	samples: number // as asked for
+	fb: WebGLFramebuffer // drawn into
+	tex: WebGLTexture // the finished picture
 	depth: WebGLRenderbuffer
+	// multisampled: `fb` draws into `color`, resolve_scene_target copies it to `tex` through `resolve_fb`
+	color: WebGLRenderbuffer | null
+	resolve_fb: WebGLFramebuffer | null
 }
 
 const max_billboards = 16384
@@ -1294,6 +1303,7 @@ class Gpu {
 	shadow: ShadowMap | null = null
 	post_prog: Program | null = null // PostProcess3D, made when a scene first uses one
 	post_failed = false
+	target_failed = false
 	scene: SceneTarget | null = null
 	meshes = new Map<string, GpuMesh>()
 	textures = new Map<string, WebGLTexture | null>() // null: cannot be made (not retried)
@@ -1301,6 +1311,7 @@ class Gpu {
 	bb_vbuf: WebGLBuffer | null = null
 	bb_ibuf: WebGLBuffer | null = null
 	uint32_ok = false
+	aniso: EXT_texture_filter_anisotropic | null = null
 
 	constructor(gl: WebGLRenderingContext) {
 		this.gl = gl
@@ -1311,6 +1322,7 @@ class Gpu {
 		if (this.ok || this.failed) return this.ok
 		const gl = this.gl
 		this.uint32_ok = this.webgl2 || gl.getExtension('OES_element_index_uint') !== null
+		this.aniso = gl.getExtension('EXT_texture_filter_anisotropic')
 		this.derivatives = this.webgl2 || gl.getExtension('OES_standard_derivatives') !== null
 		try {
 			const mesh_attrs = ['position', 'normal', 'uv', 'joints', 'weights']
@@ -1371,7 +1383,14 @@ class Gpu {
 		else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, src)
 		const pot = (w & (w - 1)) === 0 && (h & (h - 1)) === 0
 		const wrap = repeat && (this.webgl2 || pot) ? gl.REPEAT : gl.CLAMP_TO_EDGE
-		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+		// mipmaps keep far and slanted textures from sparkling (WebGL 1 has them for power-of-two sizes only)
+		const mips = this.webgl2 || pot
+		if (mips) gl.generateMipmap(gl.TEXTURE_2D)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR)
+		if (mips && repeat && this.aniso !== null) {
+			const most = gl.getParameter(this.aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT) as number
+			gl.texParameterf(gl.TEXTURE_2D, this.aniso.TEXTURE_MAX_ANISOTROPY_EXT, Math.min(4, most))
+		}
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap)
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap)
@@ -1417,57 +1436,85 @@ class Gpu {
 		return this.shadow
 	}
 
-	// ensure_post makes the post shader and a scene target of this size. null when the browser cannot: the world is
-	// then drawn straight to the canvas, ungraded.
-	ensure_post(w: number, h: number): SceneTarget | null {
-		if (this.post_failed) return null
-		if (this.scene !== null && this.scene.w === w && this.scene.h === h) return this.scene
-		this.free_scene_target()
-		const gl = this.gl
+	// ensure_post makes the post shader. false when the browser cannot: the world is then shown ungraded.
+	ensure_post(): boolean {
+		if (this.post_failed) return false
 		try {
 			if (this.post_prog === null) this.post_prog = this.program(billboard_vs, post_fs, ['position', 'uv', 'color'], 'post')
 		} catch (e) {
 			console.error(`[render3d] ${V.as_error(e).message}`)
 			this.post_failed = true
-			return null
+			return false
 		}
-		// half floats keep light above white for the tone mapping; rgba8 is cut off at white
-		const hdr = this.webgl2 && (gl.getExtension('EXT_color_buffer_float') !== null || gl.getExtension('EXT_color_buffer_half_float') !== null)
-		this.scene = (hdr ? this.make_scene_target(w, h, true) : null) ?? this.make_scene_target(w, h, false)
-		if (this.scene === null) {
-			console.error('[render3d] no offscreen target for PostProcess3D, drawing without it')
-			this.post_failed = true
-		}
-		return this.scene
+		return true
 	}
 
-	make_scene_target(w: number, h: number, hdr: boolean): SceneTarget | null {
+	// ensure_scene_target makes the offscreen picture (again when the size or the wishes change). null when the browser
+	// cannot: the world is then drawn straight to the canvas. `hdr`: half floats keep light above white for the tone
+	// mapping, rgba8 is cut off at white. `samples` > 1 anti-aliases (WebGL 2).
+	ensure_scene_target(w: number, h: number, hdr: boolean, samples: number): SceneTarget | null {
+		if (this.target_failed) return null
+		const t = this.scene
+		if (t !== null && t.w === w && t.h === h && t.hdr === hdr && t.samples === samples) return t
+		this.free_scene_target()
 		const gl = this.gl
+		const half = hdr && this.webgl2 && (gl.getExtension('EXT_color_buffer_float') !== null || gl.getExtension('EXT_color_buffer_half_float') !== null)
+		const tries: [boolean, number][] = [[half, samples], [half, 1], [false, samples], [false, 1]]
+		for (const [float, n] of tries) {
+			const made = this.make_scene_target(w, h, float, n)
+			if (made === null) continue
+			made.hdr = hdr
+			made.samples = samples
+			this.scene = made
+			return made
+		}
+		console.error('[render3d] no offscreen target, drawing straight to the canvas')
+		this.target_failed = true
+		return null
+	}
+
+	make_scene_target(w: number, h: number, float: boolean, samples: number): SceneTarget | null {
+		const gl = this.gl
+		const gl2 = gl as unknown as WebGL2RenderingContext
+		const format = float ? gl2.RGBA16F : gl2.RGBA8
+		if (samples > 1) {
+			const offered = this.webgl2 ? (gl2.getInternalformatParameter(gl2.RENDERBUFFER, format, gl2.SAMPLES) as Int32Array | null) : null
+			samples = Math.min(samples, offered !== null && offered.length > 0 ? offered[0] : 1)
+			if (samples <= 1) return null // the caller tries again without
+		}
 		const tex = gl.createTexture()!
 		gl.bindTexture(gl.TEXTURE_2D, tex)
-		if (hdr) {
-			const gl2 = gl as unknown as WebGL2RenderingContext
-			gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA16F, w, h, 0, gl2.RGBA, gl2.HALF_FLOAT, null)
-		} else {
-			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
-		}
+		if (float) gl2.texImage2D(gl2.TEXTURE_2D, 0, format, w, h, 0, gl2.RGBA, gl2.HALF_FLOAT, null)
+		else if (this.webgl2) gl2.texImage2D(gl2.TEXTURE_2D, 0, format, w, h, 0, gl2.RGBA, gl2.UNSIGNED_BYTE, null)
+		else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
 		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+		const prev = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
+		const depth_format = this.webgl2 ? gl2.DEPTH_COMPONENT24 : gl.DEPTH_COMPONENT16
 		const depth = gl.createRenderbuffer()!
 		gl.bindRenderbuffer(gl.RENDERBUFFER, depth)
-		gl.renderbufferStorage(gl.RENDERBUFFER, this.webgl2 ? (gl as unknown as WebGL2RenderingContext).DEPTH_COMPONENT24 : gl.DEPTH_COMPONENT16, w, h)
-		gl.bindRenderbuffer(gl.RENDERBUFFER, null)
-		const prev = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
-		const fb = gl.createFramebuffer()!
-		gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
-		gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+		if (samples > 1) gl2.renderbufferStorageMultisample(gl2.RENDERBUFFER, samples, depth_format, w, h)
+		else gl.renderbufferStorage(gl.RENDERBUFFER, depth_format, w, h)
+		const t: SceneTarget = { w, h, hdr: float, samples, fb: gl.createFramebuffer()!, tex, depth, color: null, resolve_fb: null }
+		gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb)
 		gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth)
-		const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+		let ok = true
+		if (samples > 1) {
+			t.color = gl.createRenderbuffer()!
+			gl.bindRenderbuffer(gl.RENDERBUFFER, t.color)
+			gl2.renderbufferStorageMultisample(gl2.RENDERBUFFER, samples, format, w, h)
+			gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.RENDERBUFFER, t.color)
+			ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+			t.resolve_fb = gl.createFramebuffer()!
+			gl.bindFramebuffer(gl.FRAMEBUFFER, t.resolve_fb)
+		}
+		gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+		ok = ok && gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+		gl.bindRenderbuffer(gl.RENDERBUFFER, null)
 		gl.bindFramebuffer(gl.FRAMEBUFFER, prev)
 		gl.bindTexture(gl.TEXTURE_2D, null)
-		const t = { w, h, fb, tex, depth }
 		if (!ok) {
 			this.delete_scene_target(t)
 			return null
@@ -1475,13 +1522,26 @@ class Gpu {
 		return t
 	}
 
+	// resolve_scene_target averages the samples into the target's texture.
+	resolve_scene_target(t: SceneTarget) {
+		if (t.resolve_fb === null) return
+		const gl2 = this.gl as unknown as WebGL2RenderingContext
+		gl2.bindFramebuffer(gl2.READ_FRAMEBUFFER, t.fb)
+		gl2.bindFramebuffer(gl2.DRAW_FRAMEBUFFER, t.resolve_fb)
+		gl2.blitFramebuffer(0, 0, t.w, t.h, 0, 0, t.w, t.h, gl2.COLOR_BUFFER_BIT, gl2.NEAREST)
+		// the samples and the depth are not needed any more: phones then skip writing them to memory
+		gl2.invalidateFramebuffer(gl2.READ_FRAMEBUFFER, [gl2.COLOR_ATTACHMENT0, gl2.DEPTH_ATTACHMENT])
+	}
+
 	delete_scene_target(t: SceneTarget) {
 		this.gl.deleteFramebuffer(t.fb)
 		this.gl.deleteTexture(t.tex)
 		this.gl.deleteRenderbuffer(t.depth)
+		if (t.color !== null) this.gl.deleteRenderbuffer(t.color)
+		if (t.resolve_fb !== null) this.gl.deleteFramebuffer(t.resolve_fb)
 	}
 
-	// free_scene_target gives the memory back (the size changed, or the scene has no PostProcess3D any more).
+	// free_scene_target gives the memory back (the size changed, or nothing needs the offscreen picture any more).
 	free_scene_target() {
 		if (this.scene !== null) this.delete_scene_target(this.scene)
 		this.scene = null
@@ -1697,14 +1757,151 @@ interface DrawItem {
 	world: Mat4
 	comp: core.Component
 	blend: Blend
-	dist: number
+	dist: number // from the eye to the node
+	// Bounding sphere in world space; sized = false when the size is not known.
+	center: Vec3
+	radius: number
+	sized: boolean
+	// the draw order of opaque items (see sort_solid)
+	band: number
+	state: string
 }
 
 class Lights {
 	env = new Environment3D()
 	sun = V.make(DirectionalLight3D, { intensity: 0 })
 	has_sun = false
-	points: number[] = []
+	points: LightPoint[] = []
+}
+
+// ---------- Culling (render3d/culling.v) ----------
+
+// frustum_of: the planes (a, b, c, d) of a view-projection matrix, inside where a*x + b*y + c*z + d >= 0.
+export function frustum_of(vp: Mat4): number[][] {
+	const m = vp.m
+	const row = (i: number) => [m[i], m[4 + i], m[8 + i], m[12 + i]]
+	const w = row(3)
+	const planes: number[][] = []
+	for (let i = 0; i < 3; i++) {
+		const r = row(i)
+		planes.push(w.map((x, k) => x + r[k]), w.map((x, k) => x - r[k]))
+	}
+	return planes.map((p) => {
+		const l = Math.hypot(p[0], p[1], p[2])
+		return l > 0 ? p.map((x) => x / l) : p
+	})
+}
+
+export function sphere_visible(planes: number[][], c: Vec3, radius: number): boolean {
+	for (const p of planes) if (p[0] * c.x + p[1] * c.y + p[2] * c.z + p[3] < -radius) return false
+	return true
+}
+
+function max_scale(w: Mat4): number {
+	return Math.max(w.axis(0).length(), w.axis(1).length(), w.axis(2).length())
+}
+
+// item_sphere sets the item's bounding sphere; items without a known size are never culled.
+function item_sphere(it: DrawItem) {
+	let model: model3d.Model | null = null
+	let pad = 1
+	if (it.kind === 'mesh') {
+		const c = it.comp as MeshRenderer3D
+		if (c.model_data === null) {
+			// built-in shapes fit in a unit cube around the origin (a grid may be wider); a set model is still loading
+			if (c.model.is_set() || c.mesh === 'grid') return
+			it.center = it.world.translation_part()
+			it.radius = 0.9 * max_scale(it.world)
+			it.sized = true
+			return
+		}
+		model = c.model_data
+	} else if (it.kind === 'skinned') {
+		model = (it.comp as SkinnedModel3D).data
+		pad = 1.5 // the rest pose's bounds; animations reach further (arms, attacks)
+	}
+	if (model === null) return
+	it.center = it.world.transform_point(model.min.op_add(model.max).mul(0.5))
+	it.radius = model.max.op_sub(model.min).mul(0.5).length() * pad * max_scale(it.world)
+	it.sized = true
+}
+
+// casts_into_view: whether a caster, or the ground its shadow falls on (the sphere slid along the light by about its
+// own height), is inside the camera's frustum.
+function casts_into_view(it: DrawItem, planes: number[][], light_dir: Vec3): boolean {
+	if (!it.sized || sphere_visible(planes, it.center, it.radius)) return true
+	const reach = (it.center.y + it.radius) / Math.max(0.2, Math.abs(light_dir.y))
+	for (let k = 1; k < 4; k++) {
+		if (sphere_visible(planes, it.center.op_add(light_dir.mul((reach * k) / 3)), it.radius)) return true
+	}
+	return false
+}
+
+// ---------- Point lights (render3d/lights.v) ----------
+
+// LightPoint — a PointLight3D as the renderer uses it this frame.
+export interface LightPoint {
+	pos: Vec3
+	range: number
+	r: number // color * intensity, with this frame's flicker
+	g: number
+	b: number
+	power: number // brightness without the flicker, so flickering lights do not change places in the ranking
+}
+
+function light_point(c: PointLight3D, pos: Vec3): LightPoint {
+	const f = c.flicker > 0 ? 1 - c.flicker * Math.random() * 0.5 : 1
+	const k = (c.intensity * f) / 255
+	const power = (Math.max(c.color.r, c.color.g, c.color.b) / 255) * c.intensity
+	return { pos, range: c.range, r: c.color.r * k, g: c.color.g * k, b: c.color.b * k, power }
+}
+
+// strongest_lights picks the (at most max_point_lights) lights that matter most to an item, brightest first. Lights
+// that do not reach its sphere are left out. Things around the eye, or of unknown size (the ground), get the lights
+// that matter most near the eye.
+export function strongest_lights(points: LightPoint[], center: Vec3, radius: number, sized: boolean, eye: Vec3): LightPoint[] {
+	const best: LightPoint[] = []
+	const scores: number[] = []
+	const around = !sized || center.distance(eye) <= radius
+	for (const l of points) {
+		const gap = sized ? Math.max(0, center.distance(l.pos) - radius) : 0
+		if (sized && gap >= l.range) continue
+		const d = around ? eye.distance(l.pos) / l.range : 0
+		const k = 1 - gap / l.range
+		const score = around ? l.power / (1 + d * d) : l.power * k * k
+		let at = best.length
+		while (at > 0 && scores[at - 1] < score) at--
+		if (at >= max_point_lights) continue
+		best.splice(at, 0, l)
+		scores.splice(at, 0, score)
+		if (best.length > max_point_lights) {
+			best.pop()
+			scores.pop()
+		}
+	}
+	return best
+}
+
+// band_around: the band of things the eye is inside of (the ground, a room) or whose size is not known.
+const band_around = 1000
+
+// sort_solid: the opaque items in draw order. Near ones first, so the depth test rejects what they hide before it is
+// shaded; at about the same distance, items that share their GPU state follow each other. The ground comes last.
+function sort_solid(items: DrawItem[], eye: Vec3): DrawItem[] {
+	const solid = items.filter((it) => it.blend === 'opaque' && (it.kind === 'mesh' || it.kind === 'skinned'))
+	for (const it of solid) {
+		const d = it.sized ? it.center.distance(eye) - it.radius : 0
+		it.band = d > 0 ? Math.trunc(2 * Math.log2(1 + d)) : band_around
+		if (it.kind === 'mesh') {
+			const c = it.comp as MeshRenderer3D
+			it.state = (c.double_sided ? 'b|' : 'a|') + (c.model_data !== null ? model_key(c.model_data) : c.mesh) + '|' + c.texture.id + '|' + c.pattern
+		} else {
+			const m = (it.comp as SkinnedModel3D).data
+			it.state = m !== null ? 's|' + model_key(m) : 's'
+		}
+	}
+	// (the sort is stable: equal items keep the order of the tree)
+	return solid.sort((a, b) => a.band - b.band || (a.state < b.state ? -1 : a.state > b.state ? 1 : 0))
 }
 
 // Renderer3D draws the 3D components of a scene into the canvas. velo.app calls it between the 2D world and the
@@ -1729,6 +1926,12 @@ export class Renderer3D {
 	time = 0
 	draw_calls = 0
 	triangles = 0
+	// Meshes and skinned models outside the camera's view are skipped; `culled` counts them.
+	culling = true
+	culled = 0
+	// Samples per pixel of the 3D world (App's `msaa`; 1 = no anti-aliasing). WebGL 2 only.
+	msaa = 4
+	lights: LightPoint[] = []
 	// background drawn by the 3D pass: clear to the fog color instead of the app's background
 	clear_to_fog = true
 	// the sun's shadow map of this frame (see render_shadow_map): set when it was rendered, read by setup_fs
@@ -1749,7 +1952,7 @@ export class Renderer3D {
 		this.cam = null
 		this.post = null
 		const fr = new Lights()
-		this.collect(scene.root, fr)
+		this.collect(scene.root, Mat4.identity(), fr)
 		const cam = this.cam as Camera3D | null
 		if (cam === null) return
 		if (this.gpu === null) this.gpu = new Gpu(gfx.gl)
@@ -1759,7 +1962,6 @@ export class Renderer3D {
 		this.time = scene.time
 		cam.compute(width / height)
 		this.vp = cam.projection.op_mul(cam.view)
-		for (const it of this.items) it.dist = it.world.translation_part().distance(cam.eye)
 		const inv = cam.view.inverse()
 		this.right = inv.axis(0).normalized()
 		this.up = inv.axis(1).normalized()
@@ -1770,10 +1972,23 @@ export class Renderer3D {
 		} catch (e) {
 			console.error(`[render3d] shadow map: ${V.as_error(e).message}`)
 		}
-		// with a PostProcess3D the world goes into a texture first, graded onto the canvas at the end
-		const post = this.post as PostProcess3D | null
-		if (post === null) gpu.free_scene_target()
-		const target = post !== null ? gpu.ensure_post(width, height) : null
+		// the shadow casters are drawn: now drop what the camera does not see
+		this.culled = 0
+		this.lights = fr.points
+		if (this.culling) {
+			const planes = frustum_of(this.vp)
+			const before = this.items.length
+			this.items = this.items.filter((it) => !it.sized || sphere_visible(planes, it.center, it.radius))
+			this.culled = before - this.items.length
+			this.lights = fr.points.filter((l) => sphere_visible(planes, l.pos, l.range))
+		}
+		for (const it of this.items) it.dist = it.world.translation_part().distance(cam.eye)
+		// The world goes into a texture first, put on the canvas at the end: to anti-alias it (the canvas itself has no
+		// MSAA, see Gfx) and to grade it when there is a PostProcess3D. On dense screens 2 samples are enough.
+		const post = this.post !== null && gpu.ensure_post() ? (this.post as PostProcess3D) : null
+		const samples = gpu.webgl2 ? Math.max(1, Math.min(this.msaa, globalThis.devicePixelRatio >= 2 ? 2 : 16)) : 1
+		if (post === null && samples === 1) gpu.free_scene_target()
+		const target = post !== null || samples > 1 ? gpu.ensure_scene_target(width, height, post !== null, samples) : null
 		const canvas_fb = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
 		if (target !== null) {
 			const prev_clear = gl.getParameter(gl.COLOR_CLEAR_VALUE) as Float32Array
@@ -1795,10 +2010,10 @@ export class Renderer3D {
 		gl.cullFace(gl.BACK)
 		gl.activeTexture(gl.TEXTURE0)
 		try {
+			this.setup_fs(fr.env, fr.sun, fr.has_sun)
+			// opaque first, then the background where nothing covers it, the blob shadows, and transparent things far to near
+			for (const it of sort_solid(this.items, cam.eye)) this.draw_item(it)
 			if (this.clear_to_fog) this.draw_background(fr.env)
-			this.setup_fs(fr.env, fr.sun, fr.has_sun, fr.points)
-			// opaque first, then the blob shadows, then transparent things far to near
-			for (const it of this.items) if (it.blend === 'opaque' && (it.kind === 'mesh' || it.kind === 'skinned')) this.draw_item(it)
 			this.bb.clear()
 			this.order.length = 0
 			for (const it of this.items) this.add_shadow(it)
@@ -1821,7 +2036,8 @@ export class Renderer3D {
 				}
 			}
 			this.flush_billboards()
-			if (target !== null && post !== null) {
+			if (target !== null) {
+				gpu.resolve_scene_target(target)
 				gl.bindFramebuffer(gl.FRAMEBUFFER, canvas_fb)
 				this.draw_post(post, target)
 			}
@@ -1835,17 +2051,20 @@ export class Renderer3D {
 		}
 	}
 
-	// draw_post puts the graded picture on the canvas.
-	draw_post(post: PostProcess3D, target: SceneTarget) {
+	// draw_post puts the picture on the canvas, graded when there is a PostProcess3D.
+	draw_post(post: PostProcess3D | null, target: SceneTarget) {
 		const gpu = this.gpu!
 		const gl = gpu.gl
 		gl.disable(gl.DEPTH_TEST)
 		gl.depthMask(false)
 		const white = 0xffffffff
 		const verts = [-1, 1, 0, 0, 1, white, -1, -1, 0, 0, 0, white, 1, -1, 0, 1, 0, white, 1, 1, 0, 1, 1, white]
-		gl.useProgram(gpu.post_prog!.prog)
-		gl.uniform4fv(gpu.post_prog!.fs_params, post.post_uniforms())
-		this.draw_bb_vertices(verts, target.tex, this.clear_to_fog ? 'opaque' : 'premultiplied', Mat4.identity(), gpu.post_prog!)
+		const prog = post !== null ? gpu.post_prog! : gpu.bb_prog!
+		if (post !== null) {
+			gl.useProgram(prog.prog)
+			gl.uniform4fv(prog.fs_params, post.post_uniforms())
+		}
+		this.draw_bb_vertices(verts, target.tex, this.clear_to_fog ? 'opaque' : 'premultiplied', Mat4.identity(), prog)
 		gl.bindTexture(gl.TEXTURE_2D, gpu.white) // it must not stay bound: it is the target of the next frame
 	}
 
@@ -1854,7 +2073,7 @@ export class Renderer3D {
 	render_shadow_map(fr: Lights, cam: Camera3D, width: number, height: number) {
 		const sun = fr.sun
 		if (!fr.has_sun || !sun.shadows || sun.intensity <= 0) return
-		const casters = this.items.filter((it) => it.blend === 'opaque' && this.casts_shadow(it))
+		let casters = this.items.filter((it) => it.blend === 'opaque' && this.casts_shadow(it))
 		if (casters.length === 0) return
 		const gpu = this.gpu!
 		const gl = gpu.gl
@@ -1890,6 +2109,15 @@ export class Renderer3D {
 		const zfar = back + radius * 1.2
 		const proj = Mat4.ortho(cx - radius, cx + radius, cy - radius, cy + radius, 0.1, zfar)
 		const light_vp = proj.op_mul(view)
+		// only the casters that can land in the map's window and whose shadow can be seen
+		if (this.culling) {
+			const planes = frustum_of(this.vp)
+			casters = casters.filter((it) => {
+				if (!it.sized) return true
+				const l = view.transform_point(it.center)
+				return Math.abs(l.x - cx) <= radius + it.radius && Math.abs(l.y - cy) <= radius + it.radius && casts_into_view(it, planes, dir)
+			})
+		}
 		// world -> (u, v, depth 0..1)
 		const bias = Mat4.identity()
 		bias.m[0] = 0.5
@@ -1977,9 +2205,16 @@ export class Renderer3D {
 		this.draw_calls++
 	}
 
-	collect(n: core.Node, fr: Lights) {
+	// collect notes the components of `n` and its children; `parent` is the world matrix of the node above.
+	collect(n: core.Node, parent: Mat4, fr: Lights) {
 		if (!n.active || n.destroyed) return
-		const world = n.components.length > 0 ? world_matrix(n) : Mat4.identity()
+		let world = parent
+		for (const c of n.components) {
+			if (c instanceof Transform3D) {
+				world = parent.op_mul(c.local_matrix())
+				break
+			}
+		}
 		for (const c of n.components) {
 			if (!c.enabled) continue
 			if (c instanceof Environment3D) {
@@ -1990,12 +2225,7 @@ export class Renderer3D {
 					fr.has_sun = true
 				}
 			} else if (c instanceof PointLight3D) {
-				if (fr.points.length < max_point_lights * 8) {
-					const p = world.translation_part()
-					const f = c.flicker > 0 ? 1 - c.flicker * Math.random() * 0.5 : 1
-					const k = (c.intensity * f) / 255
-					fr.points.push(p.x, p.y, p.z, c.range, c.color.r * k, c.color.g * k, c.color.b * k, 0)
-				}
+				if (c.range > 0 && c.intensity > 0) fr.points.push(light_point(c, world.translation_part()))
 			} else if (c instanceof Camera3D) {
 				if (this.cam === null) this.cam = c
 			} else if (c instanceof PostProcess3D) {
@@ -2010,11 +2240,13 @@ export class Renderer3D {
 				this.add_item('trail', c.additive ? 'additive' : 'alpha', n, c, world)
 			}
 		}
-		for (const ch of n.children) this.collect(ch, fr)
+		for (const ch of n.children) this.collect(ch, world, fr)
 	}
 
 	add_item(kind: ItemKind, blend: Blend, node: core.Node, comp: core.Component, world: Mat4) {
-		this.items.push({ kind, node, world, comp, blend, dist: 0 })
+		const it: DrawItem = { kind, node, world, comp, blend, dist: 0, center: new Vec3(), radius: 0, sized: false, band: 0, state: '' }
+		item_sphere(it)
+		this.items.push(it)
 	}
 
 	set_fs(slot: number, a: number, b: number, c: number, d: number) {
@@ -2029,7 +2261,7 @@ export class Renderer3D {
 		this.set_fs(slot, (c.r / 255) * k, (c.g / 255) * k, (c.b / 255) * k, c.a / 255)
 	}
 
-	setup_fs(env: Environment3D, sun: DirectionalLight3D, has_sun: boolean, points: number[]) {
+	setup_fs(env: Environment3D, sun: DirectionalLight3D, has_sun: boolean) {
 		this.fs.fill(0)
 		const d = sun.direction.normalized().neg()
 		this.set_fs(fs_sun_dir, d.x, d.y, d.z, 0)
@@ -2040,7 +2272,6 @@ export class Renderer3D {
 		this.set_fs(fs_camera, eye.x, eye.y, eye.z, env.fog_density)
 		const fog = env.fog_color
 		this.set_fs(fs_fog, fog.r / 255, fog.g / 255, fog.b / 255, 0)
-		for (let i = 0; i < points.length; i++) this.fs[fs_points * 4 + i] = points[i]
 		if (this.shadow_on) {
 			const sp = this.shadow_params
 			this.set_fs(fs_shadow, sp[0], sp[1], sp[2], sp[3])
@@ -2048,11 +2279,25 @@ export class Renderer3D {
 		}
 	}
 
+	// set_points fills the point light slots with the lights that matter most to an item.
+	set_points(it: DrawItem) {
+		const best = strongest_lights(this.lights, it.center, it.radius, it.sized, this.cam!.eye)
+		for (let i = 0; i < max_point_lights; i++) {
+			const l = best[i]
+			if (l !== undefined) {
+				this.set_fs(fs_points + i * 2, l.pos.x, l.pos.y, l.pos.z, l.range)
+				this.set_fs(fs_points + i * 2 + 1, l.r, l.g, l.b, 0)
+			} else {
+				this.set_fs(fs_points + i * 2, 0, 0, 0, 0) // range 0: no light
+			}
+		}
+	}
+
 	// draw_background: a vertical gradient from the fog color (horizon) to a deeper sky color, behind everything.
 	draw_background(env: Environment3D) {
 		const fog = env.fog_color
 		const top = rgba(Math.trunc(fog.r * 0.62), Math.trunc(fog.g * 0.66), Math.trunc(fog.b * 0.82), 255)
-		const z = 0.99999
+		const z = 1 // the far plane: it only fills what nothing covers
 		const ct = pack_color(top)
 		const cf = pack_color(rgba(fog.r, fog.g, fog.b, 255))
 		const verts = [-1, 1, z, 0, 0, ct, -1, -1, z, 0, 1, cf, 1, -1, z, 1, 1, cf, 1, 1, z, 1, 0, ct]
@@ -2062,6 +2307,7 @@ export class Renderer3D {
 	// ---------- Meshes ----------
 
 	draw_item(it: DrawItem) {
+		this.set_points(it)
 		if (it.kind === 'mesh') this.draw_mesh_renderer(it.comp as MeshRenderer3D, it.world)
 		else if (it.kind === 'skinned') this.draw_skinned(it.comp as SkinnedModel3D, it.world)
 	}
@@ -2431,6 +2677,7 @@ export function register_builtins(r: serialize.Registry) {
 export function install(a: App): Renderer3D {
 	register_builtins(a.registry)
 	const r = new_renderer(a.db)
+	r.msaa = a.cfg.msaa
 	a.world_data = r
 	a.world_draw = (data: unknown, scene: core.Scene, width: number, height: number) => {
 		;(data as Renderer3D).draw(a.gfx!, scene, width, height)
