@@ -62,6 +62,7 @@ node Main {
 | `Trail3D` | A ribbon left behind a moving node (dashes, swords, missiles) |
 | `Terrain3D` | A heightmap ground: `size`, `resolution`, `height`, and a noise `seed`/`frequency`/`octaves` (or a grayscale `heightmap`). `flat_radius`/`flat_blend`/`flat_height` level a spot for a town. Up to four layers (`layer0`..`layer3` textures or `color0`..`color3`, repeated `tile` times) are mixed by a splat map: sand below `sand_level`, rock on slopes steeper than `rock_slope`, dirt by noise (`dirt_amount`). Methods: `height_at(x, z)`, `normal_at(x, z)`, `paint(x, z, radius, layer, strength)` and `paint_line(...)` for roads, `build()` after changing fields. Casts and receives shadows. |
 | `Skybox3D` | The background sky: an equirectangular `texture` (2:1 panorama), or a procedural sky from `top`, `horizon`, `bottom`, a sun disk (`sun_size`, `sun_color`, placed by the scene's sun) and `clouds`. `rotation`, `brightness`, `tint`. Replaces the gradient of `Environment3D`; fog still applies to the scene. |
+| `PostProcess3D` | Grades the finished picture of the 3D world (see [Post-processing](#post-processing)). Off unless a scene has one. |
 
 ## Terrain and sky
 
@@ -84,6 +85,27 @@ MeshRenderer3D { mesh = "sphere"  color = [230, 190, 90]  pbr = true  metallic =
 MeshRenderer3D { mesh = "cube"  pbr = true  normal_map = @asset("d3a10020")  uv_scale = [3, 1.5] }
 ```
 
+## Post-processing
+
+Off by default. Add one `PostProcess3D` to a scene (or to a node from code) and the 3D world is drawn into a texture first, then graded onto the window. The HUD (Canvas nodes) is drawn afterwards and is never touched.
+
+```
+node Post { PostProcess3D { exposure = 1.1  saturation = 1.15  contrast = 1.05  vignette = 0.35 } }
+```
+
+| Field | Meaning |
+|---|---|
+| `exposure` | Brightness before tone mapping (1) |
+| `tonemap` | How light brighter than white fits the screen. `soft` (default) bends only the bright end and keeps the other colors; `aces` is the film curve, with more contrast everywhere; `none` cuts it off. |
+| `contrast`, `saturation` | 1 = unchanged; saturation 0 = gray |
+| `tint` | Multiplies the picture |
+| `vignette`, `vignette_radius`, `vignette_color` | How strong the corners are covered (0..1), where that starts (0 = middle, 1 = corners) and with which color |
+
+- Set `enabled = false` on the component to switch it off at run time, e.g. from a quality setting; the texture's memory is given back.
+- The texture holds half floats where the GPU can render them, so highlights above white survive until tone mapping; otherwise it is rgba8. It keeps the window's anti-aliasing (`msaa`) on desktop and mobile. The web build has no anti-aliasing, with or without it.
+- `soft` also lowers pure white a little (to about 93%) to leave room for brighter light. Use `none` for a scene that must keep exact whites.
+- It costs one more full-screen pass and, with 4x MSAA, about 56 bytes of GPU memory per pixel. Measure on a low-end phone before shipping with it on.
+
 ## Models and skinned animation
 
 See [models-and-animation.md](models-and-animation.md) for FBX and glTF/GLB import, skinning and clips.
@@ -94,7 +116,8 @@ See [models-and-animation.md](models-and-animation.md) for FBX and glTF/GLB impo
 
 ## Limitations
 
-- Shadows are one directional shadow map (the first sun with `shadows`) around the camera; point lights cast none. Transparent meshes neither cast nor receive them. The editor's scene view draws no shadow maps.
+- Shadows are one directional shadow map (the first sun with `shadows`) around the camera; point lights cast none. Transparent meshes neither cast nor receive them. The editor's scene view draws no shadow maps and no post-processing.
+- Post-processing has no bloom, blur or depth effects yet.
 - PBR has no image-based lighting: reflections come from the sky/ground ambient colors. Lighting is not gamma-corrected.
 - One UV set per mesh.
 - ASCII FBX is not read. glTF is read without Draco compression or morph targets.

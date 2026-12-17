@@ -18,6 +18,7 @@ game.run()
 | `Camera3D` | View: `fov`, `near`, `far`, `target`. Methods: `world_to_screen`, `screen_ray`. |
 | `DirectionalLight3D` | `direction`, `color`, `intensity` |
 | `PointLight3D` | `color`, `intensity`, `range`, `flicker` (up to 4 at once) |
+| `PostProcess3D` | `exposure`, `tonemap`, `contrast`, `saturation`, `tint`, `vignette`, `vignette_radius`, `vignette_color` |
 | `Environment3D` | `sky`, `ground`, `ambient`, `fog_density`, fog color |
 | `MeshRenderer3D` | `mesh` or `texture`/`pattern`, `color`, `emissive`, `rim`, `blend`, `unlit`, `uv_scale`, `uv_scroll`, `shadow`, `grid_cells` |
 | `SkinnedModel3D` | `model`, `clip`, `speed`, `looping`, `in_place`, `fade`. Methods: `play(name)`, `clips()`, `hit_flash()`, `bone_world(name) ?Mat4`, `update(dt)`. |

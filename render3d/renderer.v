@@ -30,6 +30,8 @@ mut:
 	shadow_vp     core.Mat4 // world -> shadow map (u, v, depth 0..1)
 	shadow_params [4]f32    // strength, depth bias, normal offset (meters), 1 / map size
 	sky           &Skybox3D = unsafe { nil } // the first active Skybox3D of this frame
+	post          &PostProcess3D = unsafe { nil } // the first active PostProcess3D of this frame
+	post_on       bool // the world is already drawn into the scene target (see post.v)
 pub mut:
 	draw_calls int
 	triangles  int
@@ -88,9 +90,18 @@ pub:
 }
 
 // prepare renders what the 3D pass samples, before the frame's render pass begins (a pass cannot be nested):
-// the sun's shadow map. velo.app calls it through App.world_prepass; without it (the editor's scene view) a
-// frame has no real shadows.
+// the sun's shadow map and, with a PostProcess3D in the scene, the world itself. velo.app calls it through
+// App.world_prepass; without it (the editor's scene view) a frame has no real shadows and no post-processing.
 pub fn (mut r Renderer3D) prepare(scene &core.Scene, width int, height int) {
+	r.post = unsafe { nil }
+	r.post_on = false
+	r.render_shadow_map(scene, width, height)
+	if scene != unsafe { nil } && width > 0 && height > 0 {
+		r.render_scene_target(scene, width, height)
+	}
+}
+
+fn (mut r Renderer3D) render_shadow_map(scene &core.Scene, width int, height int) {
 	r.shadow_on = false
 	r.shadow_draw_calls = 0
 	r.shadow_triangles = 0
@@ -299,6 +310,11 @@ fn (mut r Renderer3D) draw_shadow_mesh(gm GpuMesh, world core.Mat4, light_vp cor
 
 // draw renders the scene's 3D world into the current pass, `width` x `height` pixels.
 pub fn (mut r Renderer3D) draw(scene &core.Scene, width int, height int) {
+	if r.post_on {
+		r.draw_post(width, height)
+		r.post_on = false
+		return
+	}
 	r.draw_view(scene, ViewOptions{
 		width:  width
 		height: height
@@ -538,6 +554,14 @@ fn (mut r Renderer3D) collect(n &core.Node, mut fr Lights) {
 		for c in n.get_components[Skybox3D]() {
 			if c.enabled {
 				r.sky = unsafe { c }
+				break
+			}
+		}
+	}
+	if r.post == unsafe { nil } {
+		for c in n.get_components[PostProcess3D]() {
+			if c.enabled {
+				r.post = unsafe { c }
 				break
 			}
 		}

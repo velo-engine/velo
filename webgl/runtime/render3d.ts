@@ -1144,6 +1144,46 @@ void main() {
 }
 `
 
+// The last shader of PostProcess3D (render3d/post.v): grades the scene's picture.
+const post_grade = 0 // x exposure, y contrast, z saturation, w tone mapping (0 none, 1 soft, 2 aces)
+const post_tint = 1 // rgb, w = vignette strength
+const post_vignette = 2 // rgb, w = vignette radius
+const post_slots = 3
+
+const post_fs =
+	glsl_header +
+	`uniform vec4 fs_params[${post_slots}];
+uniform sampler2D tex_smp;
+in vec2 v_uv;
+in vec4 v_color;
+layout(location = 0) out vec4 frag_color;
+void main() {
+	vec2 UV = v_uv;
+	vec4 C = texture(tex_smp, UV);
+	vec3 col = max(C.rgb, vec3(0.0)) * fs_params[${post_grade}].x * fs_params[${post_tint}].rgb;
+	if (fs_params[${post_grade}].w > 1.5) {
+		// the ACES curve (Narkowicz) works on linear light; the engine lights in display space
+		vec3 x = pow(col, vec3(2.2));
+		x = clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+		col = pow(x, vec3(1.0 / 2.2));
+	} else if (fs_params[${post_grade}].w > 0.5) {
+		// straight up to 0.8, then bending toward 1
+		vec3 over = max(col - vec3(0.8), vec3(0.0));
+		col = min(col, vec3(0.8)) + 0.2 * (vec3(1.0) - exp(-over * 5.0));
+	}
+	col = clamp(col, 0.0, 1.0);
+	float luma = dot(col, vec3(0.2126, 0.7152, 0.0722));
+	col = clamp(mix(vec3(luma), col, fs_params[${post_grade}].z), 0.0, 1.0);
+	// a power curve around the middle gray: black stays black, so an empty pixel stays empty
+	col = min(0.5 * pow(col * 2.0, vec3(fs_params[${post_grade}].y)), vec3(1.0));
+	float corner = length(UV * 2.0 - 1.0) * 0.70710678;
+	float vig = smoothstep(fs_params[${post_vignette}].w, 1.0, corner) * fs_params[${post_tint}].w;
+	col = mix(col, fs_params[${post_vignette}].rgb, vig);
+	float alpha = mix(C.a, 1.0, vig);
+	frag_color = vec4(col, alpha);
+}
+`
+
 // to_glsl100 rewrites the GLSL ES 3.0 shaders above for WebGL 1. `derivatives`: OES_standard_derivatives is on
 // (dFdx/dFdy for normal maps); without it normal maps are ignored.
 function to_glsl100(src: string, vertex: boolean, derivatives: boolean): string {
@@ -1162,6 +1202,41 @@ function to_glsl100(src: string, vertex: boolean, derivatives: boolean): string 
 		s = s.replace(/texture\(/g, 'texture2D(')
 	}
 	return s
+}
+
+// PostProcess3D — grades the picture of the 3D world (see render3d/post.v).
+export class PostProcess3D extends core.Component {
+	static __vname = 'render3d.PostProcess3D'
+	static __fields: FieldSpec[] = [
+		{ name: 'exposure', type: 'f32' },
+		{ name: 'tonemap', type: 'string' },
+		{ name: 'contrast', type: 'f32' },
+		{ name: 'saturation', type: 'f32' },
+		{ name: 'tint', type: 'Color' },
+		{ name: 'vignette', type: 'f32' },
+		{ name: 'vignette_radius', type: 'f32' },
+		{ name: 'vignette_color', type: 'Color' },
+	]
+	exposure = 1
+	tonemap = 'soft'
+	contrast = 1
+	saturation = 1
+	tint = rgba(255, 255, 255, 255)
+	vignette = 0
+	vignette_radius = 0.45
+	vignette_color = rgba(0, 0, 0, 255)
+
+	post_uniforms(): Float32Array {
+		const mode = this.tonemap === 'aces' ? 2 : this.tonemap === 'none' ? 0 : 1
+		const t = this.tint
+		const v = this.vignette_color
+		const between = (x: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, x))
+		return new Float32Array([
+			Math.max(0, this.exposure), Math.max(0.01, this.contrast), Math.max(0, this.saturation), mode,
+			t.r / 255, t.g / 255, t.b / 255, between(this.vignette, 0, 1),
+			v.r / 255, v.g / 255, v.b / 255, between(this.vignette_radius, 0, 0.99),
+		])
+	}
 }
 
 // ---------- GPU objects (render3d/gpu.v) ----------
@@ -1193,6 +1268,15 @@ interface ShadowMap {
 	depth: WebGLRenderbuffer
 }
 
+// SceneTarget — the offscreen picture of the 3D world (PostProcess3D).
+interface SceneTarget {
+	w: number
+	h: number
+	fb: WebGLFramebuffer
+	tex: WebGLTexture
+	depth: WebGLRenderbuffer
+}
+
 const max_billboards = 16384
 const BB_FLOATS = 6 // x y z u v rgba8 per vertex (24 bytes)
 
@@ -1208,6 +1292,9 @@ class Gpu {
 	shsk_prog: Program | null = null // shadow map depth, skinned meshes
 	derivatives = false
 	shadow: ShadowMap | null = null
+	post_prog: Program | null = null // PostProcess3D, made when a scene first uses one
+	post_failed = false
+	scene: SceneTarget | null = null
 	meshes = new Map<string, GpuMesh>()
 	textures = new Map<string, WebGLTexture | null>() // null: cannot be made (not retried)
 	white: WebGLTexture | null = null
@@ -1328,6 +1415,76 @@ class Gpu {
 		}
 		this.shadow = { size, fb, tex, depth }
 		return this.shadow
+	}
+
+	// ensure_post makes the post shader and a scene target of this size. null when the browser cannot: the world is
+	// then drawn straight to the canvas, ungraded.
+	ensure_post(w: number, h: number): SceneTarget | null {
+		if (this.post_failed) return null
+		if (this.scene !== null && this.scene.w === w && this.scene.h === h) return this.scene
+		this.free_scene_target()
+		const gl = this.gl
+		try {
+			if (this.post_prog === null) this.post_prog = this.program(billboard_vs, post_fs, ['position', 'uv', 'color'], 'post')
+		} catch (e) {
+			console.error(`[render3d] ${V.as_error(e).message}`)
+			this.post_failed = true
+			return null
+		}
+		// half floats keep light above white for the tone mapping; rgba8 is cut off at white
+		const hdr = this.webgl2 && (gl.getExtension('EXT_color_buffer_float') !== null || gl.getExtension('EXT_color_buffer_half_float') !== null)
+		this.scene = (hdr ? this.make_scene_target(w, h, true) : null) ?? this.make_scene_target(w, h, false)
+		if (this.scene === null) {
+			console.error('[render3d] no offscreen target for PostProcess3D, drawing without it')
+			this.post_failed = true
+		}
+		return this.scene
+	}
+
+	make_scene_target(w: number, h: number, hdr: boolean): SceneTarget | null {
+		const gl = this.gl
+		const tex = gl.createTexture()!
+		gl.bindTexture(gl.TEXTURE_2D, tex)
+		if (hdr) {
+			const gl2 = gl as unknown as WebGL2RenderingContext
+			gl2.texImage2D(gl2.TEXTURE_2D, 0, gl2.RGBA16F, w, h, 0, gl2.RGBA, gl2.HALF_FLOAT, null)
+		} else {
+			gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null)
+		}
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+		gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+		const depth = gl.createRenderbuffer()!
+		gl.bindRenderbuffer(gl.RENDERBUFFER, depth)
+		gl.renderbufferStorage(gl.RENDERBUFFER, this.webgl2 ? (gl as unknown as WebGL2RenderingContext).DEPTH_COMPONENT24 : gl.DEPTH_COMPONENT16, w, h)
+		gl.bindRenderbuffer(gl.RENDERBUFFER, null)
+		const prev = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
+		const fb = gl.createFramebuffer()!
+		gl.bindFramebuffer(gl.FRAMEBUFFER, fb)
+		gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0)
+		gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, depth)
+		const ok = gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE
+		gl.bindFramebuffer(gl.FRAMEBUFFER, prev)
+		gl.bindTexture(gl.TEXTURE_2D, null)
+		const t = { w, h, fb, tex, depth }
+		if (!ok) {
+			this.delete_scene_target(t)
+			return null
+		}
+		return t
+	}
+
+	delete_scene_target(t: SceneTarget) {
+		this.gl.deleteFramebuffer(t.fb)
+		this.gl.deleteTexture(t.tex)
+		this.gl.deleteRenderbuffer(t.depth)
+	}
+
+	// free_scene_target gives the memory back (the size changed, or the scene has no PostProcess3D any more).
+	free_scene_target() {
+		if (this.scene !== null) this.delete_scene_target(this.scene)
+		this.scene = null
 	}
 
 	// texture_from_image uploads a decoded image once under `key`.
@@ -1566,6 +1723,7 @@ export class Renderer3D {
 	bb_u32 = new Uint32Array(this.bb_data)
 	vp = Mat4.identity()
 	cam: Camera3D | null = null
+	post: PostProcess3D | null = null // the first active PostProcess3D of this frame
 	right = new Vec3()
 	up = new Vec3()
 	time = 0
@@ -1589,6 +1747,7 @@ export class Renderer3D {
 		if (!scene || width <= 0 || height <= 0) return
 		this.items.length = 0
 		this.cam = null
+		this.post = null
 		const fr = new Lights()
 		this.collect(scene.root, fr)
 		const cam = this.cam as Camera3D | null
@@ -1610,6 +1769,21 @@ export class Renderer3D {
 			this.render_shadow_map(fr, cam, width, height)
 		} catch (e) {
 			console.error(`[render3d] shadow map: ${V.as_error(e).message}`)
+		}
+		// with a PostProcess3D the world goes into a texture first, graded onto the canvas at the end
+		const post = this.post as PostProcess3D | null
+		if (post === null) gpu.free_scene_target()
+		const target = post !== null ? gpu.ensure_post(width, height) : null
+		const canvas_fb = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null
+		if (target !== null) {
+			const prev_clear = gl.getParameter(gl.COLOR_CLEAR_VALUE) as Float32Array
+			gl.bindFramebuffer(gl.FRAMEBUFFER, target.fb)
+			gl.disable(gl.SCISSOR_TEST)
+			gl.colorMask(true, true, true, true)
+			// empty pixels stay transparent: without clear_to_fog the 2D world behind shows through them
+			gl.clearColor(0, 0, 0, 0)
+			gl.clear(gl.COLOR_BUFFER_BIT)
+			gl.clearColor(prev_clear[0], prev_clear[1], prev_clear[2], prev_clear[3])
 		}
 		gl.viewport(0, 0, width, height)
 		gl.disable(gl.SCISSOR_TEST)
@@ -1647,13 +1821,32 @@ export class Renderer3D {
 				}
 			}
 			this.flush_billboards()
+			if (target !== null && post !== null) {
+				gl.bindFramebuffer(gl.FRAMEBUFFER, canvas_fb)
+				this.draw_post(post, target)
+			}
 		} finally {
+			gl.bindFramebuffer(gl.FRAMEBUFFER, canvas_fb)
 			this.shadow_on = false
 			gl.disable(gl.DEPTH_TEST)
 			gl.depthMask(true)
 			gl.disable(gl.CULL_FACE)
 			gfx.restore_state()
 		}
+	}
+
+	// draw_post puts the graded picture on the canvas.
+	draw_post(post: PostProcess3D, target: SceneTarget) {
+		const gpu = this.gpu!
+		const gl = gpu.gl
+		gl.disable(gl.DEPTH_TEST)
+		gl.depthMask(false)
+		const white = 0xffffffff
+		const verts = [-1, 1, 0, 0, 1, white, -1, -1, 0, 0, 0, white, 1, -1, 0, 1, 0, white, 1, 1, 0, 1, 1, white]
+		gl.useProgram(gpu.post_prog!.prog)
+		gl.uniform4fv(gpu.post_prog!.fs_params, post.post_uniforms())
+		this.draw_bb_vertices(verts, target.tex, this.clear_to_fog ? 'opaque' : 'premultiplied', Mat4.identity(), gpu.post_prog!)
+		gl.bindTexture(gl.TEXTURE_2D, gpu.white) // it must not stay bound: it is the target of the next frame
 	}
 
 	// render_shadow_map renders the depth of the shadow casters as the sun sees them into the shadow map, before the
@@ -1805,6 +1998,8 @@ export class Renderer3D {
 				}
 			} else if (c instanceof Camera3D) {
 				if (this.cam === null) this.cam = c
+			} else if (c instanceof PostProcess3D) {
+				if (this.post === null) this.post = c
 			} else if (c instanceof MeshRenderer3D) {
 				this.add_item('mesh', blend_from(c.blend), n, c, world)
 			} else if (c instanceof SkinnedModel3D) {
@@ -2154,7 +2349,7 @@ export class Renderer3D {
 		this.bb.clear()
 	}
 
-	draw_bb_vertices(verts: number[], img: WebGLTexture, blend: Blend, mvp: Mat4) {
+	draw_bb_vertices(verts: number[], img: WebGLTexture, blend: Blend | 'premultiplied', mvp: Mat4, prog?: Program) {
 		const quads = Math.min(Math.trunc(verts.length / (4 * BB_FLOATS)), max_billboards)
 		if (quads === 0) return
 		const gpu = this.gpu!
@@ -2170,9 +2365,14 @@ export class Renderer3D {
 			f[i + 4] = verts[i + 4]
 			u[i + 5] = verts[i + 5]
 		}
-		const p = gpu.bb_prog!
+		const p = prog ?? gpu.bb_prog!
 		gl.useProgram(p.prog)
-		this.apply_blend(gl, blend)
+		if (blend === 'premultiplied') {
+			gl.enable(gl.BLEND)
+			gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA)
+		} else {
+			this.apply_blend(gl, blend)
+		}
 		gl.disable(gl.CULL_FACE)
 		gl.bindBuffer(gl.ARRAY_BUFFER, gpu.bb_vbuf)
 		gl.bufferData(gl.ARRAY_BUFFER, new Uint8Array(this.bb_data, 0, nf * 4), gl.STREAM_DRAW)
@@ -2224,6 +2424,7 @@ export function register_builtins(r: serialize.Registry) {
 	r.register(BoneAttach3D)
 	r.register(Particles3D)
 	r.register(Trail3D)
+	r.register(PostProcess3D)
 }
 
 // install adds 3D to a game: registers the components and draws the 3D world every frame.

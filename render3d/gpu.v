@@ -10,6 +10,7 @@ import velo.model3d
 
 fn C.velo3d_depth(desc &gfx.PipelineDesc, compare int, write bool)
 fn C.velo3d_shadow_target(desc &gfx.PipelineDesc)
+fn C.velo3d_scene_target(d &gfx.PipelineDesc, format int, samples int)
 
 // Vertex — the mesh vertex layout (64 bytes).
 struct Vertex {
@@ -88,6 +89,12 @@ mut:
 	smp_clamp gfx.Sampler
 	smp_near  gfx.Sampler // nearest, clamp (the shadow map)
 	shadow    ShadowMap
+	// PostProcess3D (see post.v), made when a scene first uses one
+	shd_post      gfx.Shader
+	post_ok       bool
+	post_failed   bool
+	scene         SceneTarget
+	in_scene_pass bool // drawing into `scene`: its pipelines have another color format than the window's
 	meshes    map[string]GpuMesh
 	textures  map[string]GpuTexture
 	versions  map[string]int // versioned_texture: the version each key was made from
@@ -96,6 +103,9 @@ mut:
 	bb_ibuf   gfx.Buffer
 	bb_verts  []BVertex
 }
+
+// scene_pipeline: added to the key of a pipeline made for the offscreen scene target.
+const scene_pipeline = 1000
 
 fn pipeline_key(kind int, blend Blend, cull bool) int {
 	return kind * 100 + int(blend) * 10 + if cull {
@@ -196,16 +206,18 @@ fn (mut g Gpu) init() bool {
 	return true
 }
 
-// pipeline: kind 0 = mesh, 1 = skinned mesh, 2 = billboard, 3 = shadow map (mesh), 4 = shadow map (skinned mesh).
+// pipeline: kind 0 = mesh, 1 = skinned mesh, 2 = billboard, 3 = shadow map (mesh), 4 = shadow map (skinned mesh),
+// 5 = the post-processing of the whole picture.
 fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
-	key := pipeline_key(kind, blend, cull)
+	to_scene := g.in_scene_pass && kind < 3
+	key := pipeline_key(kind, blend, cull) + if to_scene { scene_pipeline } else { 0 }
 	if p := g.pips[key] {
 		return p
 	}
 	mut pd := gfx.PipelineDesc{}
 	unsafe { vmemset(&pd, 0, int(sizeof(pd))) }
-	if kind == 2 {
-		pd.shader = g.shd_bb
+	if kind == 2 || kind == 5 {
+		pd.shader = if kind == 2 { g.shd_bb } else { g.shd_post }
 		pd.layout.buffers[0].stride = int(sizeof(BVertex))
 		pd.layout.attrs[0] = gfx.VertexAttrDesc{
 			format: .float3
@@ -275,8 +287,14 @@ fn (mut g Gpu) pipeline(kind int, blend Blend, cull bool) gfx.Pipeline {
 		}
 	}
 
-	if kind >= 3 {
+	if kind == 3 || kind == 4 {
 		C.velo3d_shadow_target(&pd)
+	} else if kind == 5 {
+		// over everything; its colors are premultiplied
+		C.velo3d_depth(&pd, int(gfx.CompareFunc.always), false)
+		pd.colors[0].blend.src_factor_rgb = .one
+	} else if to_scene {
+		C.velo3d_scene_target(&pd, int(g.scene.format), g.scene.samples)
 	}
 	pd.label = c'velo3d-pipeline'
 	p := gfx.make_pipeline(&pd)
