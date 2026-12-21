@@ -6,11 +6,13 @@ import math
 //
 // Applied: bone rotate / translate(x,y) / scale(x,y) / shear(x,y) timelines, slot attachment, rgba / rgb /
 // alpha and draw order timelines, mesh deform (4.2 layout), linear / stepped / bezier curves, all five
-// bone inherit modes, 1- and 2-bone IK constraints with their mix / bendPositive timelines, region and
-// (weighted) mesh attachments, linked meshes, skins (the chosen skin, then `default`), additive blending.
-// Not applied (listed in SpineData.skipped when a file uses them): transform / path / physics constraints,
-// IK softness / stretch / compress, clipping, attachment sequences, tint black, events, multiply / screen
-// blending (drawn normally).
+// bone inherit modes (and inherit timelines), 1- and 2-bone IK constraints with their mix / bendPositive timelines (1-bone IK also
+// with compress / stretch / uniform), path constraints (setup values: position, spacing, mixes), IK and
+// path constraints interleaved by their `order`, region and (weighted) mesh attachments, linked meshes,
+// skins (the chosen skin, then `default`), additive blending.
+// Not applied (listed in SpineData.skipped when a file uses them): transform / physics constraints, path
+// constraint timelines, path attachment deform, IK softness and 2-bone stretch, clipping, attachment
+// sequences, tint black, events, multiply / screen blending (drawn normally).
 
 pub struct SpWorld {
 pub mut:
@@ -32,6 +34,7 @@ pub mut:
 	sy  f32 = 1
 	shx f32
 	shy f32
+	inh SpInherit // inherit mode (setup, or an inherit timeline's)
 }
 
 // SpPiece — the triangles of one attachment, in pixels from the skeleton origin, y down; `uvs` in page pixels.
@@ -166,7 +169,7 @@ fn (d &SpineData) world_transform(i int, l SpLocal, mut w []SpWorld) {
 		wx: pa * l.x + pb * l.y + p.wx
 		wy: pc * l.x + pd * l.y + p.wy
 	}
-	match bone.inherit {
+	match l.inh {
 		.normal {
 			ry := l.rot + 90 + l.shy
 			la := cosd(l.rot + l.shx) * l.sx
@@ -221,7 +224,7 @@ fn (d &SpineData) world_transform(i int, l SpLocal, mut w []SpWorld) {
 			za *= s
 			zc *= s
 			s = f32(math.sqrt(f64(za * za + zc * zc)))
-			if bone.inherit == .no_scale && (pa * pd - pb * pc < 0) {
+			if l.inh == .no_scale && (pa * pd - pb * pc < 0) {
 				s = -s
 			}
 			r2 := math.pi / 2 + math.atan2(f64(zc), f64(za))
@@ -255,33 +258,51 @@ fn wrap180(x f32) f32 {
 	}
 }
 
-fn (d &SpineData) update_all(locals []SpLocal, mut w []SpWorld) {
+// update_all recomputes every bone's world matrix from its local transform, in bone order (parents first),
+// except the bones whose world matrix a path constraint set (`fixed`): Spine leaves those as the constraint
+// left them and only updates their children.
+fn (d &SpineData) update_all(locals []SpLocal, mut w []SpWorld, fixed []bool) {
 	for i in 0 .. d.bones.len {
+		if i < fixed.len && fixed[i] {
+			continue
+		}
 		d.world_transform(i, locals[i], mut w)
 	}
 }
 
-// ik1 points one bone at the target (IkConstraint.apply1, no stretch).
-fn (d &SpineData) ik1(bi int, tx f32, ty f32, alpha f32, mut locals []SpLocal, w []SpWorld) {
+// ik1 points one bone at the target (IkConstraint.apply1), stretching or compressing it toward the target
+// when the constraint asks for it.
+fn (d &SpineData) ik1(bi int, tx f32, ty f32, compress bool, stretch bool, uniform bool, alpha f32, mut locals []SpLocal, w []SpWorld) {
 	bone := d.bones[bi]
 	if bone.parent < 0 {
 		return
 	}
 	p := w[bone.parent]
 	l := locals[bi]
+	mut pa, mut pb, mut pc, mut pd := p.a, p.b, p.c, p.d
 	mut rot_ik := -l.shx - l.rot
 	mut x := f32(0)
 	mut y := f32(0)
-	if bone.inherit == .only_translation {
+	if l.inh == .only_translation {
 		x = tx - w[bi].wx
 		y = ty - w[bi].wy
 	} else {
+		if l.inh == .no_rotation_or_reflection {
+			mut den := pa * pa + pc * pc
+			if den < 0.0001 {
+				den = 0.0001
+			}
+			s := absf(pa * pd - pb * pc) / den
+			pb = -pc * s
+			pd = pa * s
+			rot_ik += f32(math.atan2(f64(pc), f64(pa))) * rad_deg
+		}
 		dx := tx - p.wx
 		dy := ty - p.wy
-		det := p.a * p.d - p.b * p.c
+		det := pa * pd - pb * pc
 		if absf(det) > 0.0001 {
-			x = (dx * p.d - dy * p.b) / det - l.x
-			y = (dy * p.a - dx * p.c) / det - l.y
+			x = (dx * pd - dy * pb) / det - l.x
+			y = (dy * pa - dx * pc) / det - l.y
 		}
 	}
 	rot_ik += f32(math.atan2(f64(y), f64(x))) * rad_deg
@@ -289,6 +310,23 @@ fn (d &SpineData) ik1(bi int, tx f32, ty f32, alpha f32, mut locals []SpLocal, w
 		rot_ik += 180
 	}
 	rot_ik = wrap180(rot_ik)
+	if compress || stretch {
+		if l.inh == .no_scale || l.inh == .no_scale_or_reflection {
+			x = tx - w[bi].wx
+			y = ty - w[bi].wy
+		}
+		b := bone.length * l.sx
+		if b > 0.0001 {
+			dd := x * x + y * y
+			if (compress && dd < b * b) || (stretch && dd > b * b) {
+				s := (f32(math.sqrt(f64(dd))) / b - 1) * alpha + 1
+				locals[bi].sx = l.sx * s
+				if uniform {
+					locals[bi].sy = l.sy * s
+				}
+			}
+		}
+	}
 	locals[bi].rot = l.rot + rot_ik * alpha
 }
 
@@ -344,7 +382,7 @@ fn (d &SpineData) ik2(pi int, ci int, tx f32, ty f32, bend int, alpha f32, mut l
 	l1 := f32(math.sqrt(f64(dx * dx + dy * dy)))
 	mut l2 := child.length * csx
 	if l1 < 0.0001 {
-		d.ik1(pi, tx, ty, alpha, mut locals, w)
+		d.ik1(pi, tx, ty, false, false, false, alpha, mut locals, w)
 		locals[ci].rot = cl.rot
 		return
 	}
@@ -458,9 +496,14 @@ pub mut:
 	deforms map[string][]f32 // '<slot>/<attachment>' -> offsets
 }
 
-// pose evaluates `anim` (or the setup pose) at `t` seconds.
+// pose evaluates `anim` (or the setup pose) at `t` seconds, with the default skin.
 pub fn (d &SpineData) pose(anim ?SpAnimation, t f32) SpinePose {
-	mut locals := d.bones.map(SpLocal{it.x, it.y, it.rotation, it.scale_x, it.scale_y, it.shear_x, it.shear_y})
+	return d.pose_skin(anim, t, '')
+}
+
+// pose_skin: pose, looking attachments up in `skin` first (path constraints read their slot's path).
+pub fn (d &SpineData) pose_skin(anim ?SpAnimation, t f32, skin string) SpinePose {
+	mut locals := d.bones.map(SpLocal{it.x, it.y, it.rotation, it.scale_x, it.scale_y, it.shear_x, it.shear_y, it.inherit})
 	mut p := SpinePose{
 		world:  []SpWorld{len: d.bones.len}
 		colors: d.slots.map(it.color)
@@ -507,6 +550,16 @@ pub fn (d &SpineData) pose(anim ?SpAnimation, t f32) SpinePose {
 				}
 				.shear_y {
 					locals[b].shy = setup.shear_y + v[0]
+				}
+			}
+		}
+		for tl in a.inherits {
+			if t + key_eps < tl.keys[0].time {
+				continue
+			}
+			for k in tl.keys {
+				if k.time <= t + key_eps {
+					locals[tl.bone].inh = k.inherit
 				}
 			}
 		}
@@ -565,28 +618,535 @@ pub fn (d &SpineData) pose(anim ?SpAnimation, t f32) SpinePose {
 			ik_bend[tl.ik] = if bend < 0 { -1 } else { 1 }
 		}
 	}
-	d.update_all(locals, mut p.world)
-	if d.iks.len > 0 {
-		mut order := []int{len: d.iks.len, init: index}
-		order.sort_with_compare(fn [d] (x &int, y &int) int {
-			return d.iks[*x].order - d.iks[*y].order
-		})
-		for i in order {
-			ik := d.iks[i]
-			if ik_mix[i] <= 0 || ik.bones.len == 0 {
+	mut fixed := []bool{len: d.bones.len}
+	d.update_all(locals, mut p.world, fixed)
+	// IK (index i) and path (index -1 - i) constraints, in their `order` (ties: IK first, as Spine sorts)
+	mut cons := []int{cap: d.iks.len + d.paths.len}
+	for i in 0 .. d.iks.len {
+		cons << i
+	}
+	for i in 0 .. d.paths.len {
+		cons << -1 - i
+	}
+	if cons.len == 0 {
+		return p
+	}
+	cons.sort_with_compare(fn [d] (x &int, y &int) int {
+		ox := if *x >= 0 { d.iks[*x].order } else { d.paths[-1 - *x].order }
+		oy := if *y >= 0 { d.iks[*y].order } else { d.paths[-1 - *y].order }
+		if ox != oy {
+			return ox - oy
+		}
+		return (if *x >= 0 { 0 } else { 1 }) - (if *y >= 0 { 0 } else { 1 })
+	})
+	for c in cons {
+		if c < 0 {
+			pc := d.paths[-1 - c]
+			name := p.attach[pc.target]
+			if name == '' {
 				continue
 			}
-			tw := p.world[ik.target]
-			if ik.bones.len == 1 {
-				d.ik1(ik.bones[0], tw.wx, tw.wy, ik_mix[i], mut locals, p.world)
-			} else {
-				d.ik2(ik.bones[0], ik.bones[1], tw.wx, tw.wy, ik_bend[i], ik_mix[i], mut locals, mut
-					p.world)
+			att := d.find_attachment(skin, pc.target, name) or { continue }
+			if att.kind != .path {
+				continue
 			}
-			d.update_all(locals, mut p.world)
+			if d.apply_path(pc, att, mut p.world) {
+				for b in pc.bones {
+					fixed[b] = true
+				}
+				d.update_all(locals, mut p.world, fixed)
+			}
+			continue
 		}
+		ik := d.iks[c]
+		if ik_mix[c] <= 0 || ik.bones.len == 0 {
+			continue
+		}
+		tw := p.world[ik.target]
+		if ik.bones.len == 1 {
+			d.ik1(ik.bones[0], tw.wx, tw.wy, ik.compress, ik.stretch, ik.uniform, ik_mix[c], mut locals,
+				p.world)
+		} else {
+			d.ik2(ik.bones[0], ik.bones[1], tw.wx, tw.wy, ik_bend[c], ik_mix[c], mut locals, mut p.world)
+		}
+		for b in ik.bones {
+			fixed[b] = false // its local transform is what counts again
+		}
+		d.update_all(locals, mut p.world, fixed)
 	}
 	return p
+}
+
+const path_eps = f32(0.00001)
+
+// path_world_vertices: the path attachment's vertices in skeleton space (VertexAttachment.computeWorldVertices).
+fn path_world_vertices(att SpAttachment, bw SpWorld, world []SpWorld) []f32 {
+	mut out := []f32{}
+	if !att.weighted {
+		for i := 0; i + 1 < att.vertices.len; i += 2 {
+			vx, vy := att.vertices[i], att.vertices[i + 1]
+			out << vx * bw.a + vy * bw.b + bw.wx
+			out << vx * bw.c + vy * bw.d + bw.wy
+		}
+		return out
+	}
+	mut bi := 0
+	mut vi := 0
+	for bi < att.bones.len {
+		count := att.bones[bi]
+		bi++
+		mut wx := f32(0)
+		mut wy := f32(0)
+		for _ in 0 .. count {
+			b := world[att.bones[bi]]
+			bi++
+			vx, vy, weight := att.vertices[vi], att.vertices[vi + 1], att.vertices[vi + 2]
+			vi += 3
+			wx += (vx * b.a + vy * b.b + b.wx) * weight
+			wy += (vx * b.c + vy * b.d + b.wy) * weight
+		}
+		out << wx
+		out << wy
+	}
+	return out
+}
+
+fn path_before(p f32, t []f32, i int, mut out []f32, o int) {
+	x1, y1 := t[i], t[i + 1]
+	r := math.atan2(f64(t[i + 3] - y1), f64(t[i + 2] - x1))
+	out[o] = x1 + p * f32(math.cos(r))
+	out[o + 1] = y1 + p * f32(math.sin(r))
+	out[o + 2] = f32(r)
+}
+
+fn path_after(p f32, t []f32, i int, mut out []f32, o int) {
+	x1, y1 := t[i + 2], t[i + 3]
+	r := math.atan2(f64(y1 - t[i + 1]), f64(x1 - t[i]))
+	out[o] = x1 + p * f32(math.cos(r))
+	out[o + 1] = y1 + p * f32(math.sin(r))
+	out[o + 2] = f32(r)
+}
+
+fn path_curve(p f32, x1 f32, y1 f32, cx1 f32, cy1 f32, cx2 f32, cy2 f32, x2 f32, y2 f32, mut out []f32, o int, tangents bool) {
+	if p < path_eps || math.is_nan(f64(p)) {
+		out[o] = x1
+		out[o + 1] = y1
+		out[o + 2] = f32(math.atan2(f64(cy1 - y1), f64(cx1 - x1)))
+		return
+	}
+	tt := p * p
+	ttt := tt * p
+	u := 1 - p
+	uu := u * u
+	uuu := uu * u
+	ut := u * p
+	ut3 := ut * 3
+	uut3 := u * ut3
+	utt3 := ut3 * p
+	x := x1 * uuu + cx1 * uut3 + cx2 * utt3 + x2 * ttt
+	y := y1 * uuu + cy1 * uut3 + cy2 * utt3 + y2 * ttt
+	out[o] = x
+	out[o + 1] = y
+	if tangents {
+		out[o + 2] = if p < 0.001 {
+			f32(math.atan2(f64(cy1 - y1), f64(cx1 - x1)))
+		} else {
+			f32(math.atan2(f64(y - (y1 * uu + cy1 * ut * 2 + cy2 * tt)), f64(x - (x1 * uu + cx1 * ut * 2 +
+				cx2 * tt))))
+		}
+	}
+}
+
+// path_positions: x, y, angle (radians) for each space along the path (PathConstraint.computeWorldPositions).
+fn (d &SpineData) path_positions(pc SpPathConstraint, att SpAttachment, all []f32, spaces []f32, tangents bool) []f32 {
+	spaces_count := spaces.len
+	mut out := []f32{len: spaces_count * 3 + 2}
+	closed := att.closed
+	mut vlen := all.len
+	mut curve_count := vlen / 6
+	mut prev_curve := -1 // NONE
+	before := -2
+	after := -3
+	mut position := pc.position
+	if !att.constant_speed {
+		lengths := att.lengths
+		curve_count -= if closed { 1 } else { 2 }
+		if curve_count < 0 || curve_count >= lengths.len {
+			return out
+		}
+		path_length := lengths[curve_count]
+		if pc.position_mode == .percent {
+			position *= path_length
+		}
+		multiplier := match pc.spacing_mode {
+			.percent { path_length }
+			.proportional { path_length / f32(spaces_count) }
+			else { f32(1) }
+		}
+		mut world := []f32{len: 8}
+		mut curve := 0
+		for i in 0 .. spaces_count {
+			o := i * 3
+			space := spaces[i] * multiplier
+			position += space
+			mut p := position
+			if closed {
+				p = f32(math.fmod(f64(p), f64(path_length)))
+				if p < 0 {
+					p += path_length
+				}
+				curve = 0
+			} else if p < 0 {
+				if prev_curve != before {
+					prev_curve = before
+					for k in 0 .. 4 {
+						world[k] = all[2 + k]
+					}
+				}
+				path_before(p, world, 0, mut out, o)
+				continue
+			} else if p > path_length {
+				if prev_curve != after {
+					prev_curve = after
+					for k in 0 .. 4 {
+						world[k] = all[vlen - 6 + k]
+					}
+				}
+				path_after(p - path_length, world, 0, mut out, o)
+				continue
+			}
+			for ; true; curve++ {
+				length := lengths[curve]
+				if p > length {
+					continue
+				}
+				if curve == 0 {
+					p /= length
+				} else {
+					prev := lengths[curve - 1]
+					p = (p - prev) / (length - prev)
+				}
+				break
+			}
+			if curve != prev_curve {
+				prev_curve = curve
+				if closed && curve == curve_count {
+					for k in 0 .. 4 {
+						world[k] = all[vlen - 4 + k]
+						world[4 + k] = all[k]
+					}
+				} else {
+					for k in 0 .. 8 {
+						world[k] = all[curve * 6 + 2 + k]
+					}
+				}
+			}
+			path_curve(p, world[0], world[1], world[2], world[3], world[4], world[5], world[6], world[7], mut
+				out, o, tangents || (i > 0 && space < path_eps))
+		}
+		return out
+	}
+	// constant speed: measure the curves in skeleton space
+	mut world := []f32{}
+	if closed {
+		vlen += 2
+		world = []f32{len: vlen}
+		for k in 0 .. vlen - 4 {
+			world[k] = all[2 + k]
+		}
+		world[vlen - 4] = all[0]
+		world[vlen - 3] = all[1]
+		world[vlen - 2] = world[0]
+		world[vlen - 1] = world[1]
+	} else {
+		curve_count--
+		vlen -= 4
+		if vlen < 8 {
+			return out
+		}
+		world = all[2..2 + vlen].clone()
+	}
+	mut curves := []f32{len: curve_count}
+	mut path_length := f32(0)
+	mut x1, mut y1 := world[0], world[1]
+	mut cx1, mut cy1, mut cx2, mut cy2, mut x2, mut y2 := f32(0), f32(0), f32(0), f32(0), f32(0), f32(0)
+	for i in 0 .. curve_count {
+		w := 2 + i * 6
+		cx1, cy1 = world[w], world[w + 1]
+		cx2, cy2 = world[w + 2], world[w + 3]
+		x2, y2 = world[w + 4], world[w + 5]
+		tmpx := (x1 - cx1 * 2 + cx2) * 0.1875
+		tmpy := (y1 - cy1 * 2 + cy2) * 0.1875
+		dddfx := ((cx1 - cx2) * 3 - x1 + x2) * 0.09375
+		dddfy := ((cy1 - cy2) * 3 - y1 + y2) * 0.09375
+		mut ddfx := tmpx * 2 + dddfx
+		mut ddfy := tmpy * 2 + dddfy
+		mut dfx := (cx1 - x1) * 0.75 + tmpx + dddfx * 0.16666667
+		mut dfy := (cy1 - y1) * 0.75 + tmpy + dddfy * 0.16666667
+		path_length += f32(math.sqrt(f64(dfx * dfx + dfy * dfy)))
+		dfx += ddfx
+		dfy += ddfy
+		ddfx += dddfx
+		ddfy += dddfy
+		path_length += f32(math.sqrt(f64(dfx * dfx + dfy * dfy)))
+		dfx += ddfx
+		dfy += ddfy
+		path_length += f32(math.sqrt(f64(dfx * dfx + dfy * dfy)))
+		dfx += ddfx + dddfx
+		dfy += ddfy + dddfy
+		path_length += f32(math.sqrt(f64(dfx * dfx + dfy * dfy)))
+		curves[i] = path_length
+		x1, y1 = x2, y2
+	}
+	if pc.position_mode == .percent {
+		position *= path_length
+	}
+	multiplier := match pc.spacing_mode {
+		.percent { path_length }
+		.proportional { path_length / f32(spaces_count) }
+		else { f32(1) }
+	}
+	mut segments := []f32{len: 10}
+	mut curve_length := f32(0)
+	mut curve := 0
+	mut segment := 0
+	for i in 0 .. spaces_count {
+		o := i * 3
+		space := spaces[i] * multiplier
+		position += space
+		mut p := position
+		if closed {
+			p = f32(math.fmod(f64(p), f64(path_length)))
+			if p < 0 {
+				p += path_length
+			}
+			curve = 0
+			segment = 0
+		} else if p < 0 {
+			path_before(p, world, 0, mut out, o)
+			continue
+		} else if p > path_length {
+			path_after(p - path_length, world, vlen - 4, mut out, o)
+			continue
+		}
+		for ; true; curve++ {
+			length := curves[curve]
+			if p > length {
+				continue
+			}
+			if curve == 0 {
+				p /= length
+			} else {
+				prev := curves[curve - 1]
+				p = (p - prev) / (length - prev)
+			}
+			break
+		}
+		if curve != prev_curve {
+			prev_curve = curve
+			ii := curve * 6
+			x1, y1 = world[ii], world[ii + 1]
+			cx1, cy1 = world[ii + 2], world[ii + 3]
+			cx2, cy2 = world[ii + 4], world[ii + 5]
+			x2, y2 = world[ii + 6], world[ii + 7]
+			tmpx := (x1 - cx1 * 2 + cx2) * 0.03
+			tmpy := (y1 - cy1 * 2 + cy2) * 0.03
+			dddfx := ((cx1 - cx2) * 3 - x1 + x2) * 0.006
+			dddfy := ((cy1 - cy2) * 3 - y1 + y2) * 0.006
+			mut ddfx := tmpx * 2 + dddfx
+			mut ddfy := tmpy * 2 + dddfy
+			mut dfx := (cx1 - x1) * 0.3 + tmpx + dddfx * 0.16666667
+			mut dfy := (cy1 - y1) * 0.3 + tmpy + dddfy * 0.16666667
+			curve_length = f32(math.sqrt(f64(dfx * dfx + dfy * dfy)))
+			segments[0] = curve_length
+			for k in 1 .. 8 {
+				dfx += ddfx
+				dfy += ddfy
+				ddfx += dddfx
+				ddfy += dddfy
+				curve_length += f32(math.sqrt(f64(dfx * dfx + dfy * dfy)))
+				segments[k] = curve_length
+			}
+			dfx += ddfx
+			dfy += ddfy
+			curve_length += f32(math.sqrt(f64(dfx * dfx + dfy * dfy)))
+			segments[8] = curve_length
+			dfx += ddfx + dddfx
+			dfy += ddfy + dddfy
+			curve_length += f32(math.sqrt(f64(dfx * dfx + dfy * dfy)))
+			segments[9] = curve_length
+			segment = 0
+		}
+		p *= curve_length
+		for ; true; segment++ {
+			length := segments[segment]
+			if p > length {
+				continue
+			}
+			if segment == 0 {
+				p /= length
+			} else {
+				prev := segments[segment - 1]
+				p = f32(segment) + (p - prev) / (length - prev)
+			}
+			break
+		}
+		path_curve(p * 0.1, x1, y1, cx1, cy1, cx2, cy2, x2, y2, mut out, o, tangents || (i > 0
+			&& space < path_eps))
+	}
+	return out
+}
+
+// apply_path lays the constraint's bones along the path (PathConstraint.update), writing their world
+// matrices directly. Returns false when it changed nothing.
+fn (d &SpineData) apply_path(pc SpPathConstraint, att SpAttachment, mut w []SpWorld) bool {
+	if pc.mix_rotate == 0 && pc.mix_x == 0 && pc.mix_y == 0 {
+		return false
+	}
+	bone_count := pc.bones.len
+	if bone_count == 0 {
+		return false
+	}
+	tangents := pc.rotate_mode == .tangent
+	scale := pc.rotate_mode == .chain_scale
+	spaces_count := if tangents { bone_count } else { bone_count + 1 }
+	mut spaces := []f32{len: spaces_count}
+	mut lengths := []f32{len: if scale { bone_count } else { 0 }}
+	spacing := pc.spacing
+	match pc.spacing_mode {
+		.percent {
+			if scale {
+				for i in 0 .. spaces_count - 1 {
+					b := w[pc.bones[i]]
+					setup := d.bones[pc.bones[i]].length
+					x, y := setup * b.a, setup * b.c
+					lengths[i] = f32(math.sqrt(f64(x * x + y * y)))
+				}
+			}
+			for i in 1 .. spaces_count {
+				spaces[i] = spacing
+			}
+		}
+		.proportional {
+			mut sum := f32(0)
+			for i in 0 .. spaces_count - 1 {
+				b := w[pc.bones[i]]
+				setup := d.bones[pc.bones[i]].length
+				if setup < path_eps {
+					if scale {
+						lengths[i] = 0
+					}
+					spaces[i + 1] = spacing
+				} else {
+					x, y := setup * b.a, setup * b.c
+					length := f32(math.sqrt(f64(x * x + y * y)))
+					if scale {
+						lengths[i] = length
+					}
+					spaces[i + 1] = length
+					sum += length
+				}
+			}
+			if sum > 0 {
+				sum = f32(spaces_count) / sum * spacing
+				for i in 1 .. spaces_count {
+					spaces[i] *= sum
+				}
+			}
+		}
+		else {
+			length_spacing := pc.spacing_mode == .length
+			for i in 0 .. spaces_count - 1 {
+				b := w[pc.bones[i]]
+				setup := d.bones[pc.bones[i]].length
+				if setup < path_eps {
+					if scale {
+						lengths[i] = 0
+					}
+					spaces[i + 1] = spacing
+				} else {
+					x, y := setup * b.a, setup * b.c
+					length := f32(math.sqrt(f64(x * x + y * y)))
+					if scale {
+						lengths[i] = length
+					}
+					spaces[i + 1] = (if length_spacing { setup + spacing } else { spacing }) * length / setup
+				}
+			}
+		}
+	}
+	slot_bone := d.slots[pc.target].bone
+	all := path_world_vertices(att, w[slot_bone], w)
+	if all.len < 8 {
+		return false
+	}
+	positions := d.path_positions(pc, att, all, spaces, tangents)
+	mut bone_x, mut bone_y := positions[0], positions[1]
+	mut offset_rotation := pc.offset_rotation
+	mut tip := false
+	if offset_rotation == 0 {
+		tip = pc.rotate_mode == .chain
+	} else {
+		sb := w[slot_bone]
+		offset_rotation *= if sb.a * sb.d - sb.b * sb.c > 0 {
+			f32(math.pi / 180)
+		} else {
+			-f32(math.pi / 180)
+		}
+	}
+	mut p := 3
+	for i in 0 .. bone_count {
+		bi := pc.bones[i]
+		mut bone := w[bi]
+		bone.wx += (bone_x - bone.wx) * pc.mix_x
+		bone.wy += (bone_y - bone.wy) * pc.mix_y
+		x, y := positions[p], positions[p + 1]
+		dx, dy := x - bone_x, y - bone_y
+		if scale {
+			length := lengths[i]
+			if length >= path_eps {
+				s := (f32(math.sqrt(f64(dx * dx + dy * dy))) / length - 1) * pc.mix_rotate + 1
+				bone.a *= s
+				bone.c *= s
+			}
+		}
+		bone_x, bone_y = x, y
+		if pc.mix_rotate > 0 {
+			a, b, c, dd := bone.a, bone.b, bone.c, bone.d
+			mut r := if tangents {
+				positions[p - 1]
+			} else if spaces[i + 1] < path_eps {
+				positions[p + 2]
+			} else {
+				f32(math.atan2(f64(dy), f64(dx)))
+			}
+			r -= f32(math.atan2(f64(c), f64(a)))
+			if tip {
+				cs := f32(math.cos(f64(r)))
+				sn := f32(math.sin(f64(r)))
+				length := d.bones[bi].length
+				bone_x += (length * (cs * a - sn * c) - dx) * pc.mix_rotate
+				bone_y += (length * (sn * a + cs * c) - dy) * pc.mix_rotate
+			} else {
+				r += offset_rotation
+			}
+			if r > f32(math.pi) {
+				r -= f32(2 * math.pi)
+			} else if r < -f32(math.pi) {
+				r += f32(2 * math.pi)
+			}
+			r *= pc.mix_rotate
+			cs := f32(math.cos(f64(r)))
+			sn := f32(math.sin(f64(r)))
+			bone.a = cs * a - sn * c
+			bone.b = cs * b - sn * dd
+			bone.c = sn * a + cs * c
+			bone.d = sn * b + cs * dd
+		}
+		w[bi] = bone
+		p += 3
+	}
+	return true
 }
 
 // find_attachment looks the attachment up in `skin`, then in the default skin.
@@ -613,7 +1173,7 @@ pub fn (d &SpineData) find_attachment(skin string, slot int, name string) ?SpAtt
 
 // build returns the drawable pieces of `anim` at `t` seconds, in draw order (y down).
 pub fn (d &SpineData) build(atlas &SpAtlas, anim ?SpAnimation, t f32, skin string) []SpPiece {
-	p := d.pose(anim, t)
+	p := d.pose_skin(anim, t, skin)
 	mut out := []SpPiece{}
 	for si in p.order {
 		name := p.attach[si]
@@ -622,7 +1182,7 @@ pub fn (d &SpineData) build(atlas &SpAtlas, anim ?SpAnimation, t f32, skin strin
 		}
 		slot := d.slots[si]
 		att := d.find_attachment(skin, si, name) or { continue }
-		if att.kind == .other {
+		if att.kind == .other || att.kind == .path {
 			continue
 		}
 		region := atlas.regions[att.path] or { continue }

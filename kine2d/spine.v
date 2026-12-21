@@ -52,7 +52,8 @@ pub mut:
 pub enum SpAttachmentKind {
 	region
 	mesh
-	other // bounding boxes, points, paths, clipping: not drawn
+	path  // curve for path constraints: not drawn
+	other // bounding boxes, points, clipping: not drawn
 }
 
 pub struct SpAttachment {
@@ -74,6 +75,10 @@ pub mut:
 	vertices  []f32 // unweighted: x, y per vertex; weighted: x, y, weight per influence
 	bones     []int // weighted: per vertex, the influence count followed by bone indices
 	weighted  bool
+	// path
+	closed         bool
+	constant_speed bool = true
+	lengths        []f32 // cumulative curve lengths
 	// linked meshes resolve to their parent's geometry after parsing
 	parent_mesh string
 	parent_skin string
@@ -112,6 +117,19 @@ pub mut:
 	bone int
 	prop SpBoneProp
 	keys []SpKey
+}
+
+// SpInheritTimeline — a bone's inherit mode switched at keys (never interpolated).
+pub struct SpInheritKey {
+pub mut:
+	time    f32
+	inherit SpInherit
+}
+
+pub struct SpInheritTimeline {
+pub mut:
+	bone int
+	keys []SpInheritKey
 }
 
 pub struct SpAttachmentKey {
@@ -172,6 +190,7 @@ pub mut:
 	name       string
 	duration   f32
 	bones      []SpBoneTimeline
+	inherits   []SpInheritTimeline
 	attach     []SpAttachmentTimeline
 	colors     []SpColorTimeline
 	deforms    []SpDeformTimeline
@@ -182,12 +201,51 @@ pub mut:
 
 pub struct SpIk {
 pub mut:
-	name   string
-	order  int
-	bones  []int
-	target int
-	mix    f32 = 1
-	bend   int = 1
+	name     string
+	order    int
+	bones    []int
+	target   int
+	mix      f32 = 1
+	bend     int = 1
+	compress bool
+	stretch  bool
+	uniform  bool
+}
+
+pub enum SpPositionMode {
+	fixed
+	percent
+}
+
+pub enum SpSpacingMode {
+	length
+	fixed
+	percent
+	proportional
+}
+
+pub enum SpRotateMode {
+	tangent
+	chain
+	chain_scale
+}
+
+// SpPathConstraint — bones laid along the path attachment of the `target` slot (PathConstraintData).
+pub struct SpPathConstraint {
+pub mut:
+	name            string
+	order           int
+	bones           []int
+	target          int // slot index
+	position_mode   SpPositionMode = .percent
+	spacing_mode    SpSpacingMode  = .length
+	rotate_mode     SpRotateMode   = .tangent
+	offset_rotation f32
+	position        f32
+	spacing         f32
+	mix_rotate      f32 = 1
+	mix_x           f32 = 1
+	mix_y           f32 = 1
 }
 
 pub struct SpineData {
@@ -199,6 +257,7 @@ pub mut:
 	slots      []SpSlot
 	skins      []SpSkin
 	iks        []SpIk
+	paths      []SpPathConstraint
 	animations map[string]SpAnimation
 	names      []string
 	skipped    []string // features present in the file but not applied (see spine_pose.v)
@@ -220,6 +279,11 @@ fn color_hex(s string) SpColor {
 		return f32(('0x' + s[i..i + 2]).parse_uint(16, 8) or { 255 }) / 255
 	}
 	return SpColor{ch(0), ch(2), ch(4), if s.len >= 8 { ch(6) } else { 1 }}
+}
+
+fn bool_of(m map[string]json2.Any, key string) bool {
+	v := m[key] or { return false }
+	return v is bool && v
 }
 
 fn inherit_of(s string) SpInherit {
@@ -298,14 +362,53 @@ pub fn parse_spine_skeleton(src string) !SpineData {
 				ik.bones << bone_index[b] or { 0 }
 			}
 		}
-		for k in ['softness', 'compress', 'stretch'] {
-			if k in m && 'ik ${k}' !in d.skipped {
-				d.skipped << 'ik ${k}'
-			}
+		ik.compress = bool_of(m, 'compress')
+		ik.stretch = bool_of(m, 'stretch')
+		ik.uniform = bool_of(m, 'uniform')
+		if 'softness' in m && 'ik softness' !in d.skipped {
+			d.skipped << 'ik softness'
+		}
+		if ik.bones.len == 2 && (ik.compress || ik.stretch) && 'ik stretch (2 bones)' !in d.skipped {
+			d.skipped << 'ik stretch (2 bones)'
 		}
 		d.iks << ik
 	}
-	for k in ['transform', 'path', 'physics'] {
+	for v in arr(root, 'path') {
+		m := obj(v) or { continue }
+		target := slot_index[str(m, 'target')] or { continue }
+		mut pc := SpPathConstraint{
+			name:            str(m, 'name')
+			order:           int(num(m, 'order', 0))
+			target:          target
+			position_mode:   if str(m, 'positionMode') == 'fixed' { .fixed } else { .percent }
+			spacing_mode:    match str(m, 'spacingMode') {
+				'fixed' { .fixed }
+				'percent' { .percent }
+				'proportional' { .proportional }
+				else { .length }
+			}
+			rotate_mode:     match str(m, 'rotateMode') {
+				'chain' { .chain }
+				'chainScale' { .chain_scale }
+				else { .tangent }
+			}
+			offset_rotation: num(m, 'rotation', 0)
+			position:        num(m, 'position', 0)
+			spacing:         num(m, 'spacing', 0)
+			mix_rotate:      num(m, 'mixRotate', 1)
+			mix_x:           num(m, 'mixX', 1)
+		}
+		pc.mix_y = num(m, 'mixY', pc.mix_x)
+		for b in arr(m, 'bones') {
+			if b is string {
+				if bi := bone_index[b] {
+					pc.bones << bi
+				}
+			}
+		}
+		d.paths << pc
+	}
+	for k in ['transform', 'physics'] {
 		if arr(root, k).len > 0 {
 			d.skipped << '${k} constraints'
 		}
@@ -415,6 +518,32 @@ fn parse_spine_attachment(name string, m map[string]json2.Any, mut d SpineData) 
 				}
 			}
 		}
+		'path' {
+			a.kind = .path
+			a.closed = bool_of(m, 'closed')
+			a.constant_speed = if cs := m['constantSpeed'] { !(cs is bool && !cs) } else { true }
+			a.lengths = floats(m, 'lengths')
+			n := int(num(m, 'vertexCount', 0)) * 2
+			verts := floats(m, 'vertices')
+			if verts.len == n {
+				a.vertices = verts
+			} else {
+				a.weighted = true
+				mut i := 0
+				for i < verts.len {
+					c := int(verts[i])
+					i++
+					a.bones << c
+					for _ in 0 .. c {
+						a.bones << int(verts[i])
+						a.vertices << verts[i + 1]
+						a.vertices << verts[i + 2]
+						a.vertices << verts[i + 3]
+						i += 4
+					}
+				}
+			}
+		}
 		'linkedmesh' {
 			a.kind = .mesh
 			a.parent_mesh = str(m, 'parent')
@@ -427,7 +556,7 @@ fn parse_spine_attachment(name string, m map[string]json2.Any, mut d SpineData) 
 			}
 		}
 		else {
-			a.kind = .other // boundingbox, point, path: not drawn
+			a.kind = .other // boundingbox, point: not drawn
 		}
 	}
 	return a
@@ -471,6 +600,22 @@ fn parse_spine_animation(name string, m map[string]json2.Any, bone_index map[str
 			bi := bone_index[bone_name] or { continue }
 			tls := obj(tv) or { continue }
 			for kind, kv in tls {
+				if kind == 'inherit' {
+					mut tl := SpInheritTimeline{
+						bone: bi
+					}
+					if kv is []json2.Any {
+						for e in kv {
+							em := obj(e) or { continue }
+							tl.keys << SpInheritKey{num(em, 'time', 0), inherit_of(str(em, 'inherit'))}
+						}
+					}
+					if tl.keys.len > 0 {
+						a.grow(tl.keys.last().time)
+						a.inherits << tl
+					}
+					continue
+				}
 				prop, names, def := match kind {
 					'rotate' { SpBoneProp.rotate, ['value'], f32(0) }
 					'translate' { SpBoneProp.translate, ['x', 'y'], f32(0) }
@@ -529,7 +674,11 @@ fn parse_spine_animation(name string, m map[string]json2.Any, bone_index map[str
 									k.values = [num(em, 'value', 1)]
 								} else {
 									c := color_hex(str(em, 'color'))
-									k.values = if kind == 'rgba' { [c.r, c.g, c.b, c.a] } else { [c.r, c.g, c.b] }
+									k.values = if kind == 'rgba' {
+										[c.r, c.g, c.b, c.a]
+									} else {
+										[c.r, c.g, c.b]
+									}
 								}
 								keys << k
 							}
