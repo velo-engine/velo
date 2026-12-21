@@ -141,8 +141,9 @@ struct Track {
 	// Context variants (see call_with / progress_with): a plain function plus a pointer it is given. These take
 	// no closure, so they also work where closures cannot run (iOS forbids the executable memory they need).
 	ctx        voidptr
-	on_call_cx fn (voidptr)             = unsafe { nil }
-	set_cx     fn (voidptr, f32)        = unsafe { nil }
+	on_call_cx fn (voidptr)      = unsafe { nil }
+	set_cx     fn (voidptr, f32) = unsafe { nil }
+	get_cx     fn (voidptr) f32  = unsafe { nil }
 mut:
 	from     Vec2
 	to       Vec2
@@ -250,6 +251,21 @@ pub fn (t &Tween) value(get fn () f32, set fn (v f32), to f32, duration f32, eas
 		ease:   ease
 		get:    get
 		set:    set
+	})
+}
+
+// value_with is value for code that ships on iOS: `get` and `set` are plain functions (no captured variables)
+// that get `ctx` back.
+//   node.tween().value_with(fn (p voidptr) f32 { return unsafe { &Bar(p) }.progress },
+//       fn (p voidptr, v f32) { mut b := unsafe { &Bar(p) }; b.progress = v }, bar, 1, 0.5, .quad_out)
+pub fn (t &Tween) value_with(get fn (voidptr) f32, set fn (voidptr, f32), ctx voidptr, to f32, duration f32, ease Ease) &Tween {
+	return t.add(duration, Track{
+		kind:   .value
+		target: vec2(to, 0)
+		ease:   ease
+		get_cx: get
+		set_cx: set
+		ctx:    ctx
 	})
 }
 
@@ -425,7 +441,15 @@ fn (mut t Tween) start_step(idx int) {
 			.position { tr.from = n.position }
 			.rotation { tr.from = vec2(n.rotation, 0) }
 			.scale { tr.from = n.scale }
-			.value { tr.from = vec2(if tr.get != unsafe { nil } { tr.get() } else { 0 }, 0) }
+			.value {
+				tr.from = vec2(if tr.get_cx != unsafe { nil } {
+					tr.get_cx(tr.ctx)
+				} else if tr.get != unsafe { nil } {
+					tr.get()
+				} else {
+					0
+				}, 0)
+			}
 			.call {}
 		}
 
