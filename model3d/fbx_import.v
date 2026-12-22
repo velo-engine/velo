@@ -190,11 +190,15 @@ fn node_xform(n &FbxNode) NodeXform {
 // matrix: T * Roff * Rp * Rpre * R * Rpost^-1 * Rp^-1 * Soff * Sp * S * Sp^-1 (FBX SDK's node transform),
 // with translations converted to meters.
 fn (x NodeXform) matrix(unit f32) core.Mat4 {
-	tr := fn [unit] (v core.Vec3) core.Mat4 {
-		return core.Mat4.translation(v.mul(unit))
-	}
 	rot := x.pre.mul(euler_quat(x.r, x.order)).mul(x.post.conjugate())
-	return tr(x.t) * tr(x.roff) * tr(x.rpiv) * core.Mat4.rotation(rot) * tr(x.rpiv.neg()) * tr(x.soff) * tr(x.spiv) * core.Mat4.scaling(x.s) * tr(x.spiv.neg())
+	return fbx_tr(x.t, unit) * fbx_tr(x.roff, unit) * fbx_tr(x.rpiv, unit) * core.Mat4.rotation(rot) * fbx_tr(x.rpiv.neg(),
+		unit) * fbx_tr(x.soff, unit) * fbx_tr(x.spiv, unit) * core.Mat4.scaling(x.s) * fbx_tr(x.spiv.neg(),
+		unit)
+}
+
+// fbx_tr: a translation by `v` in file units, converted to meters (a plain function: iOS cannot run V closures).
+fn fbx_tr(v core.Vec3, unit f32) core.Mat4 {
+	return core.Mat4.translation(v.mul(unit))
 }
 
 // scaled: a matrix of the file with its translation converted to meters.

@@ -405,7 +405,7 @@ pub fn (ps &ParticleSystem) meshes() []TexturedMesh {
 		texture:   tex
 		positions: b.pos
 		uvs:       b.uvs
-		indices:   b.quad_idx[..n * 6]
+		indices:   unsafe { b.quad_idx[..n * 6] } // no copy: quad_idx only grows, the mesh is drawn this frame
 		colors:    b.colors
 		additive:  ps.additive
 	}

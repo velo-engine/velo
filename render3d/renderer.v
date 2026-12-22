@@ -1190,9 +1190,13 @@ fn (mut r Renderer3D) draw_terrain(mut t Terrain3D, world core.Mat4) {
 		t.splat_size)
 	// the layer atlas stops at the level where the gutter around each layer is one texel (more would blend
 	// neighboring layers together)
-	atlas := r.gpu.versioned_texture('${key}:layers', t.layers_sig(), atlas_mip_levels, []u8{}, 0, 0, fn [t] () ([]u8, int, int) {
-		return t.layer_atlas(), 2 * terrain_cell, 2 * terrain_cell
-	})
+	// the atlas is only built when its layers changed (no `make` closure: iOS cannot run V closures)
+	layers_key := '${key}:layers'
+	sig := t.layers_sig()
+	atlas := r.gpu.current_texture(layers_key, sig) or {
+		r.gpu.versioned_texture(layers_key, sig, atlas_mip_levels, t.layer_atlas(), 2 * terrain_cell,
+			2 * terrain_cell)
+	}
 	tint := r.rgba(t.tint, 1)
 	r.set_fs(fs_tint, tint)
 	r.set_fs(fs_emissive, [f32(0), 0, 0, 0]!)

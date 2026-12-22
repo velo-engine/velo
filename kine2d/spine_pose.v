@@ -631,14 +631,18 @@ pub fn (d &SpineData) pose_skin(anim ?SpAnimation, t f32, skin string) SpinePose
 	if cons.len == 0 {
 		return p
 	}
-	cons.sort_with_compare(fn [d] (x &int, y &int) int {
-		ox := if *x >= 0 { d.iks[*x].order } else { d.paths[-1 - *x].order }
-		oy := if *y >= 0 { d.iks[*y].order } else { d.paths[-1 - *y].order }
-		if ox != oy {
-			return ox - oy
+	// stable insertion sort on (order, IK before path): a handful of constraints, and no comparison closure
+	// (sort_with_compare with a captured `d` needs executable heap memory, which iOS forbids)
+	for i in 1 .. cons.len {
+		c := cons[i]
+		kc := constraint_key(d, c)
+		mut j := i - 1
+		for j >= 0 && constraint_key(d, cons[j]) > kc {
+			cons[j + 1] = cons[j]
+			j--
 		}
-		return (if *x >= 0 { 0 } else { 1 }) - (if *y >= 0 { 0 } else { 1 })
-	})
+		cons[j + 1] = c
+	}
 	for c in cons {
 		if c < 0 {
 			pc := d.paths[-1 - c]
@@ -1308,4 +1312,9 @@ fn mesh_geometry(att SpAttachment, r SpRegion, bw SpWorld, world []SpWorld, defo
 		}
 	}
 	piece.indices = att.triangles.clone()
+}
+
+// constraint_key sorts constraints by their `order`; on a tie an IK constraint (c >= 0) runs before a path one.
+fn constraint_key(d &SpineData, c int) i64 {
+	return if c >= 0 { i64(d.iks[c].order) * 2 } else { i64(d.paths[-1 - c].order) * 2 + 1 }
 }

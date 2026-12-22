@@ -66,27 +66,30 @@ pub fn (mut tm TileMap) refresh_terrain() {
 	}
 }
 
+// joins_at: the cell at (c, r) counts as the same terrain as `rule` (cells outside the map: rule.border_same).
+// A method, not a closure: closures need executable heap memory, which iOS forbids.
+fn (tm &TileMap) joins_at(rule TerrainRule, c int, r int) bool {
+	if !tm.in_bounds(c, r) {
+		return rule.border_same
+	}
+	return tm.rule_set.joins(rule, tm.terrain_at(c, r))
+}
+
 fn (mut tm TileMap) refresh_cell(col int, row int) {
 	id := tm.terrain_at(col, row)
 	if id <= 0 || tm.rule_set == unsafe { nil } {
 		return
 	}
 	rule := tm.rule_set.terrains[id] or { return }
-	same := fn [tm, rule] (c int, r int) bool {
-		if !tm.in_bounds(c, r) {
-			return rule.border_same
-		}
-		return tm.rule_set.joins(rule, tm.terrain_at(c, r))
-	}
-	n := same(col, row - 1)
-	e := same(col + 1, row)
-	s := same(col, row + 1)
-	w := same(col - 1, row)
+	n := tm.joins_at(rule, col, row - 1)
+	e := tm.joins_at(rule, col + 1, row)
+	s := tm.joins_at(rule, col, row + 1)
+	w := tm.joins_at(rule, col - 1, row)
 	mut mask := edge_mask(n, e, s, w)
 	if rule.blob {
 		// clockwise from north: N NE E SE S SW W NW
-		flags := [n, same(col + 1, row - 1), e, same(col + 1, row + 1), s, same(col - 1, row + 1),
-			w, same(col - 1, row - 1)]
+		flags := [n, tm.joins_at(rule, col + 1, row - 1), e, tm.joins_at(rule, col + 1, row + 1), s,
+			tm.joins_at(rule, col - 1, row + 1), w, tm.joins_at(rule, col - 1, row - 1)]
 		mask = 0
 		for k, f in flags {
 			if f {

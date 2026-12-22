@@ -237,6 +237,12 @@ pub:
 	rows int
 }
 
+// cell_solid: the cell holds a tile listed in `solid` (any tile when `solid` is empty).
+fn (tm &TileMap) cell_solid(c int, r int, solid []int) bool {
+	t := tm.get(c, r)
+	return t >= 0 && (solid.len == 0 || t in solid)
+}
+
 // solid_boxes merges the cells whose tile is solid into as few rectangles as it can (for colliders): runs along
 // each row first, then runs with the same extent in the rows below. `solid` lists the solid tile frames; empty
 // means every non-empty tile. Orthogonal maps only (others give none).
@@ -244,26 +250,22 @@ pub fn (tm &TileMap) solid_boxes(solid []int) []TileBox {
 	if tm.tile_layout() != .orthogonal {
 		return []
 	}
-	is_solid := fn [tm, solid] (c int, r int) bool {
-		t := tm.get(c, r)
-		return t >= 0 && (solid.len == 0 || t in solid)
-	}
 	mut used := []bool{len: tm.columns * tm.rows}
 	mut out := []TileBox{}
 	for r in 0 .. tm.rows {
 		for c in 0 .. tm.columns {
-			if used[r * tm.columns + c] || !is_solid(c, r) {
+			if used[r * tm.columns + c] || !tm.cell_solid(c, r, solid) {
 				continue
 			}
 			mut w := 1
-			for c + w < tm.columns && !used[r * tm.columns + c + w] && is_solid(c + w, r) {
+			for c + w < tm.columns && !used[r * tm.columns + c + w] && tm.cell_solid(c + w, r, solid) {
 				w++
 			}
 			mut h := 1
 			for r + h < tm.rows {
 				mut full := true
 				for k in 0 .. w {
-					if used[(r + h) * tm.columns + c + k] || !is_solid(c + k, r + h) {
+					if used[(r + h) * tm.columns + c + k] || !tm.cell_solid(c + k, r + h, solid) {
 						full = false
 						break
 					}

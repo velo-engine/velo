@@ -86,7 +86,17 @@ fn (mut n Node) tick_timers(dt f32) {
 			t.left = t.interval
 		}
 	}
-	n.timers = n.timers.filter(!it.done)
+	// in place, as in tick_tweens: no new array every frame
+	mut w := 0
+	for i in 0 .. n.timers.len {
+		if !n.timers[i].done {
+			n.timers[w] = n.timers[i]
+			w++
+		}
+	}
+	if w < n.timers.len {
+		n.timers.trim(w)
+	}
 }
 
 // after runs `f` once, `seconds` from now (a timer on the scene root).

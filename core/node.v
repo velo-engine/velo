@@ -344,6 +344,10 @@ fn (mut n Node) tick(dt f32, real f32, paused bool, mut stack []&Node) {
 		// with the profiler on: one clock read per update, each one's end is the next one's start
 		mut t0 := if prof != unsafe { nil } { time.sys_mono_now() } else { u64(0) }
 		for i in 0 .. count {
+			// an update may remove components: never index past the end
+			if i >= n.components.len {
+				break
+			}
 			if !n.components[i].enabled {
 				continue
 			}

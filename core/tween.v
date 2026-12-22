@@ -529,5 +529,16 @@ fn (mut n Node) tick_tweens(dt f32) {
 		mut t := n.tweens[i]
 		t.advance(dt)
 	}
-	n.tweens = n.tweens.filter(!it.done)
+	// drop finished tweens in place (tweens started by a callback were appended and are kept); filter() would
+	// allocate a new array every frame for every node with a tween
+	mut w := 0
+	for i in 0 .. n.tweens.len {
+		if !n.tweens[i].done {
+			n.tweens[w] = n.tweens[i]
+			w++
+		}
+	}
+	if w < n.tweens.len {
+		n.tweens.trim(w)
+	}
 }

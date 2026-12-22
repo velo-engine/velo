@@ -275,10 +275,30 @@ fn color_hex(s string) SpColor {
 	if s.len < 6 {
 		return SpColor{}
 	}
-	ch := fn [s] (i int) f32 {
-		return f32(('0x' + s[i..i + 2]).parse_uint(16, 8) or { 255 }) / 255
+	return SpColor{hex_channel(s, 0), hex_channel(s, 2), hex_channel(s, 4), if s.len >= 8 {
+		hex_channel(s, 6)
+	} else {
+		1
+	}}
+}
+
+// hex_channel: the two hex digits at `i` as 0..1 (1 when they are not hex). A plain function: closures need
+// executable heap memory, which iOS forbids.
+fn hex_channel(s string, i int) f32 {
+	hi, lo := hex_digit(s[i]), hex_digit(s[i + 1])
+	if hi < 0 || lo < 0 {
+		return 1
 	}
-	return SpColor{ch(0), ch(2), ch(4), if s.len >= 8 { ch(6) } else { 1 }}
+	return f32(hi * 16 + lo) / 255
+}
+
+fn hex_digit(c u8) int {
+	return match c {
+		`0`...`9` { int(c - `0`) }
+		`a`...`f` { int(c - `a`) + 10 }
+		`A`...`F` { int(c - `A`) + 10 }
+		else { -1 }
+	}
 }
 
 fn bool_of(m map[string]json2.Any, key string) bool {

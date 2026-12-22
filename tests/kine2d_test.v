@@ -168,9 +168,9 @@ fn test_component_plays_sample() {
 		atlas: assets.ref[assets.TextAsset]('characters/goblin.atlas.json')
 	})
 	scene.add(mut node)
-	assert k.animations() == ['attack', 'idle', 'skill']
+	assert k.animations() == ['idle', 'attack', 'skill'] // file order
 	assert k.pages.len == 1
-	assert (k.current_animation() or { panic('') }).name == 'attack' // '' = the first one
+	assert (k.current_animation() or { panic('') }).name == 'idle' // '' = the first one
 	meshes := k.meshes()
 	assert meshes.len > 0
 	for m in meshes {

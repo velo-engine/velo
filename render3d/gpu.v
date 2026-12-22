@@ -638,7 +638,17 @@ fn (mut g Gpu) texture_from_bytes(key string, bytes []u8) ?GpuTexture {
 // versioned_texture: a texture made from pixels that change now and then (terrain splat maps, painted skies):
 // uploaded again, and the old image freed, when `version` changes. `make` (optional) builds the pixels lazily.
 // `levels`: mipmap levels (see make_rgba_image_mips).
-fn (mut g Gpu) versioned_texture(key string, version int, levels int, px []u8, w int, h int, make ...fn () ([]u8, int, int)) gfx.Image {
+// current_texture: the texture made for `key` by versioned_texture, if it is still at `version`.
+fn (g &Gpu) current_texture(key string, version int) ?gfx.Image {
+	t := g.textures[key] or { return none }
+	v := g.versions[key] or { return none }
+	if t.w > 0 && v == version {
+		return t.img
+	}
+	return none
+}
+
+fn (mut g Gpu) versioned_texture(key string, version int, levels int, px []u8, w int, h int) gfx.Image {
 	if t := g.textures[key] {
 		if g.versions[key] == version && t.w > 0 {
 			return t.img
@@ -647,17 +657,13 @@ fn (mut g Gpu) versioned_texture(key string, version int, levels int, px []u8, w
 			gfx.destroy_image(t.img)
 		}
 	}
-	mut data, mut dw, mut dh := px.clone(), w, h
-	if make.len > 0 {
-		data, dw, dh = make[0]()
-	}
-	if dw <= 0 || dh <= 0 || data.len < dw * dh * 4 {
+	if w <= 0 || h <= 0 || px.len < w * h * 4 {
 		return g.white
 	}
 	t := GpuTexture{
-		img: make_rgba_image_mips(data, dw, dh, levels)
-		w:   dw
-		h:   dh
+		img: make_rgba_image_mips(px, w, h, levels)
+		w:   w
+		h:   h
 	}
 	g.textures[key] = t
 	g.versions[key] = version

@@ -318,7 +318,11 @@ pub fn (mut s Scene) flush_destroyed() {
 		mut batch := s.pending_destroy.clone()
 		s.pending_destroy.clear()
 		for mut n in batch {
-			n.detach_from_scene()
+			// a node under an ancestor destroyed earlier in this batch is already detached: detaching it again
+			// would call its components' on_destroy twice (releasing their asset references twice)
+			if n.scene != unsafe { nil } {
+				n.detach_from_scene()
+			}
 			n.remove_from_parent()
 		}
 	}

@@ -82,7 +82,8 @@ pub mut:
 	held        []string          @['hide'] // asset IDs this component holds a reference to
 	hashes      []u64             @['hide'] // skel/atlas content hashes, to reload after they change on disk
 	current     string            @['hide'] // the animation `time` belongs to
-	source      string            @['hide'] // data/atlas IDs loaded
+	source      string            @['hide'] // data ID loaded
+	source_atl  string            @['hide'] // atlas ID loaded
 	machine     &core.AnimGraph = unsafe { nil }   @['hide']
 	ctrl_hash   u64               @['hide']
 	ctrl_failed bool              @['hide']
@@ -105,7 +106,8 @@ pub fn (mut k Kine2D) on_destroy() {
 }
 
 pub fn (mut k Kine2D) update(dt f32) {
-	if k.source != k.data.id + k.atlas.id || k.changed_on_disk() {
+	// compared field by field: concatenating them every frame allocated a string per Kine2D per frame
+	if k.source != k.data.id || k.source_atl != k.atlas.id || k.changed_on_disk() {
 		k.reload()
 	}
 	if k.controller.is_set() && k.drive_controller(dt) {
@@ -424,13 +426,16 @@ fn (k &Kine2D) db() ?&assets.AssetDatabase {
 
 fn (k &Kine2D) changed_on_disk() bool {
 	db := k.db() or { return false }
-	for i, key in [k.data.id, k.atlas.id] {
-		e := db.entry(db.resolve(key) or { continue }) or { continue }
-		if i < k.hashes.len && e.hash != k.hashes[i] {
-			return true
-		}
+	return k.changed_entry(db, k.data.id, 0) || k.changed_entry(db, k.atlas.id, 1)
+}
+
+// changed_entry: asset `key` no longer has the content hash k.hashes[i] (no array per call: this runs every frame).
+fn (k &Kine2D) changed_entry(db &assets.AssetDatabase, key string, i int) bool {
+	if i >= k.hashes.len {
+		return false
 	}
-	return false
+	e := db.entry(db.resolve(key) or { return false }) or { return false }
+	return e.hash != k.hashes[i]
 }
 
 // reload (re)reads the export: skeleton, atlas and the atlas image(s). On an error the old data is kept.
@@ -439,7 +444,8 @@ pub fn (mut k Kine2D) reload() {
 	if !k.data.is_set() || !k.atlas.is_set() {
 		return
 	}
-	k.source = k.data.id + k.atlas.id
+	k.source = k.data.id
+	k.source_atl = k.atlas.id
 	k.load_from(mut db) or { eprintln('[Kine2D] ${k.node.path()}: ${err}') }
 }
 
@@ -541,6 +547,12 @@ fn (mut k Kine2D) load_from(mut db assets.AssetDatabase) ! {
 		held << tex.id
 	}
 	for mut r in atlas.regions {
+		if r.page < 0 || r.page >= pages.len {
+			for id in held {
+				db.release(id)
+			}
+			return error('${db.path_of(atlas_id) or { '' }}: region "${r.path}" is on page ${r.page} (the atlas has ${pages.len})')
+		}
 		if r.width <= 0 || r.height <= 0 {
 			r.width = pages[r.page].width
 			r.height = pages[r.page].height

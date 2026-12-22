@@ -50,6 +50,39 @@ fn test_lifecycle_order() {
 	assert scene.find('A') == none
 }
 
+struct SelfRemover {
+	core.Component
+}
+
+fn (mut r SelfRemover) update(_ f32) {
+	mut n := r.node
+	n.remove_component(0)
+	n.remove_component(0)
+}
+
+fn test_destroy_parent_and_child_same_frame() {
+	mut scene := core.Scene.new('test')
+	mut parent := core.Node.new('P')
+	mut child := core.Node.new('C')
+	mut t := child.add_component(&Tracker{})
+	parent.add_child(mut child)
+	scene.add(mut parent)
+	parent.destroy() // parent first: its detach already reaches the child
+	child.destroy()
+	scene.update(0.016)
+	assert t.log.filter(it == 'destroy').len == 1
+}
+
+fn test_update_removing_components() {
+	mut scene := core.Scene.new('test')
+	mut n := core.Node.new('A')
+	n.add_component(&SelfRemover{})
+	n.add_component(&Tracker{})
+	scene.add(mut n)
+	scene.update(0.016) // used to index past the end of the shrunk component list
+	assert n.components.len == 0
+}
+
 fn test_get_component_and_mutation() {
 	mut n := core.Node.new('P').with(&Mover{ speed: 5 })
 	if mut m := n.get_component[Mover]() {
