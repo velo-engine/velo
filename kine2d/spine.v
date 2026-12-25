@@ -385,7 +385,7 @@ pub fn parse_spine_skeleton(src string) !SpineData {
 		ik.compress = bool_of(m, 'compress')
 		ik.stretch = bool_of(m, 'stretch')
 		ik.uniform = bool_of(m, 'uniform')
-		if 'softness' in m && 'ik softness' !in d.skipped {
+		if ('softness' in m) && 'ik softness' !in d.skipped {
 			d.skipped << 'ik softness'
 		}
 		if ik.bones.len == 2 && (ik.compress || ik.stretch) && 'ik stretch (2 bones)' !in d.skipped {
