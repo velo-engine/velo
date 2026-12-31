@@ -210,7 +210,7 @@ pub fn (mut a App) run() {
 		// V's SIGSEGV handler prints to stderr (not in logcat) and calls exit() inside the signal handler, which
 		// deadlocks on Android: a crash became a black screen that never closed, with no tombstone and no report
 		// in the Play Console. The system's handler logs the native stack and closes the app.
-		C.signal(C.SIGSEGV, C.SIG_DFL)
+		unsafe { C.signal(C.SIGSEGV, C.SIG_DFL) }
 	}
 	precise_timers(true) // Windows: 1 ms sleep granularity for gg's frame pacing (timer_windows.c.v)
 	android_gc_pause() // resumed in on_init, once gg's font is pinned
