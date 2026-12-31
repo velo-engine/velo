@@ -33,6 +33,9 @@ keystore_alias = "release"
 min_version = "14.0"
 simulator = "iPhone 17"
 
+[ios.info_plist]                # extra text entries of Info.plist
+NSCameraUsageDescription = "Scan QR codes."
+
 [build]
 exclude = ["sounds/drafts/*", "*.wip.png"]
 ```

@@ -456,6 +456,15 @@ fn (b IosBuild) query_xcode_info() XcodeInfo {
 	}
 }
 
+// plist_strings returns the lines of text entries, for inside a <dict>.
+fn plist_strings(entries map[string]string) []string {
+	mut s := []string{}
+	for k, v in entries {
+		s << '\t<key>${xml_escape(k)}</key>\n\t<string>${xml_escape(v)}</string>'
+	}
+	return s
+}
+
 fn (b IosBuild) info_plist() string {
 	p := b.p
 	xc := b.query_xcode_info()
@@ -540,6 +549,7 @@ fn (b IosBuild) info_plist() string {
 		s << '\t<key>GADApplicationIdentifier</key>\n\t<string>${xml_escape(p.admob_app_id_ios)}</string>'
 		s << '\t<key>SKAdNetworkItems</key>\n\t<array>\n\t\t<dict>\n\t\t\t<key>SKAdNetworkIdentifier</key>\n\t\t\t<string>cstr6suwn9.skadnetwork</string>\n\t\t</dict>\n\t</array>'
 	}
+	s << plist_strings(p.ios_info_plist)
 	s << '</dict>\n</plist>\n'
 	return s.join('\n')
 }

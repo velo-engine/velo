@@ -27,6 +27,7 @@ struct Project {
 	ios_identity  string // codesign identity for device builds; default: the first "Apple Development" one
 	ios_profile   string // .mobileprovision for device builds; default: an installed one matching `id`
 	ios_simulator string // simulator name or UDID for `velo run ios-sim`; default: a booted one, else the first iPhone
+	ios_info_plist map[string]string // [ios.info_plist]: extra text entries of Info.plist, such as permission reasons
 	// [admob]
 	admob_app_id_ios string
 }
@@ -78,6 +79,7 @@ fn load_project(dir string) Project {
 		ios_identity:   str('ios.identity', '')
 		ios_profile:    path('ios.provisioning_profile')
 		ios_simulator:  str('ios.simulator', '')
+		ios_info_plist: string_table(cfg_path, doc, 'ios.info_plist')
 		admob_app_id_ios: str('admob.app_id_ios', '')
 	}
 	if p.orientation !in ['landscape', 'portrait', 'any'] {
@@ -93,6 +95,22 @@ fn load_project(dir string) Project {
 		fail('velo.toml: icon "${p.icon}" not found')
 	}
 	return p
+}
+
+// string_table reads a table of text values, e.g. [ios.info_plist].
+fn string_table(cfg_path string, doc toml.Doc, key string) map[string]string {
+	mut out := map[string]string{}
+	table := doc.value_opt(key) or { return out }
+	if table !is map[string]toml.Any {
+		fail('${cfg_path}: ${key} must be a table')
+	}
+	for k, v in table.as_map() {
+		if v !is string {
+			fail('${cfg_path}: ${key}.${k} must be a text in quotes')
+		}
+		out[k] = v.string()
+	}
+	return out
 }
 
 // id_segment turns a name into a valid bundle/package ID segment: lowercase letters and digits, starting with a letter.
@@ -218,6 +236,9 @@ orientation = "landscape"         # landscape | portrait | any (iOS and Android)
 # identity = "Apple Development: Jane Doe (ABCDE12345)"   # default: the first development identity
 # provisioning_profile = "game.mobileprovision"           # default: an installed profile matching app.id
 # simulator = "iPhone 17"                                 # default: a booted simulator, else the first iPhone
+
+# [ios.info_plist]              # extra text entries of Info.plist, such as why the app needs a permission
+# NSCameraUsageDescription = "Scan QR codes."
 '
 
 const main_scene = 'node Main {

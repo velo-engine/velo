@@ -40,6 +40,7 @@ For mobile features that need native SDKs (ads, in-app review, sharing, leaderbo
 - It bundles `<name>.app` with `assets/` inside and signs it:
   - Simulator: ad hoc signing.
   - Device: your "Apple Development" identity and a provisioning profile for `app.id`. Xcode creates both once you sign in with your Apple ID under *Xcode > Settings > Accounts*. `ios.identity` and `ios.provisioning_profile` in `velo.toml` pick specific ones.
+- `[ios.info_plist]` in `velo.toml` adds text entries to `Info.plist`. iOS closes an app that uses the camera, the microphone and the like without the matching `NS...UsageDescription`. Use only keys that Velo does not write itself (see `info_plist` in `tools/velo/ios.v`).
 - The iOS build patches two issues in V 0.5.2's generated C (see `tools/velo/ios.v`).
 
 ## Physics on mobile
